@@ -10,6 +10,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 
 namespace CRUNInstaller
@@ -26,6 +27,8 @@ namespace CRUNInstaller
         }
 
         public static bool IsLink(string data) => data != null && !string.IsNullOrEmpty(data) && data.TrimStart('!').StartsWith("http", StringComparison.InvariantCultureIgnoreCase) && data.Contains("://");
+
+        public static string QuoteArgument(string value) => "\"" + Regex.Replace(Regex.Replace(value, @"(\\*)""", @"$1$1\"""), @"(\\+)$", "$1$1") + "\"";
 
         public static bool PathsEquals(string path1, string path2) => StringComparer.InvariantCultureIgnoreCase.Equals(Path.GetFullPath(path1), Path.GetFullPath(path2));
 

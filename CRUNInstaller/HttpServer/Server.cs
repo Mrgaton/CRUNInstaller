@@ -12,6 +12,8 @@ using System.ServiceProcess;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Web;
+using System.Web.Script.Serialization;
 
 namespace CRUNInstaller.HttpServer
 {
@@ -133,7 +135,7 @@ namespace CRUNInstaller.HttpServer
 
                 NameValueCollection query = new NameValueCollection();
 
-                var requestQuery = req.QueryString;
+                var requestQuery = HttpUtility.ParseQueryString(req.Url.Query, Encoding.UTF8);
                 foreach (string key in requestQuery.AllKeys)
                     query[key] = Environment.ExpandEnvironmentVariables(requestQuery[key] ?? string.Empty);
 
@@ -268,6 +270,9 @@ namespace CRUNInstaller.HttpServer
                     case "/run":
                         bool hide = ArgsProcessor.ParseBool(query["hide"]);
                         bool async = ArgsProcessor.ParseBool(query["async"]);
+                        bool detail = ArgsProcessor.ParseBool(query["detail"]);
+                        bool uac = ArgsProcessor.ParseBool(query["uac"]) && !Helper.IsAdministrator();
+                        bool capture = !async && !uac;
 
                         if (Helper.IsLink(path)) path = Helper.DownloadFile(path);
 
@@ -277,10 +282,11 @@ namespace CRUNInstaller.HttpServer
                             Arguments = query["args"],
 
                             CreateNoWindow = hide,
-                            UseShellExecute = async && ArgsProcessor.ParseBool(query["shell"], false),
-                            RedirectStandardOutput = !async,
+                            UseShellExecute = uac || (async && ArgsProcessor.ParseBool(query["shell"], false)),
+                            RedirectStandardOutput = capture,
+                            RedirectStandardError = capture,
 
-                            Verb = ArgsProcessor.ParseBool(query["uac"]) ? "runas" : "",
+                            Verb = uac ? "runas" : "",
                             WindowStyle = hide ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal
                         };
 
@@ -289,6 +295,19 @@ namespace CRUNInstaller.HttpServer
                             if (async)
                             {
                                 res.Return();
+                                break;
+                            }
+
+                            var errorReader = capture ? p.StandardError.ReadToEndAsync() : Task.FromResult(string.Empty);
+
+                            if (detail)
+                            {
+                                string stdout = capture ? await p.StandardOutput.ReadToEndAsync() : string.Empty;
+                                string stderr = await errorReader;
+                                p?.WaitForExit();
+
+                                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                                await res.Return(serializer.Serialize(new { code = p?.ExitCode, stdout, stderr }));
                             }
                             else
                             {
@@ -296,11 +315,13 @@ namespace CRUNInstaller.HttpServer
                                 using (var sw = new StreamWriter(res.OutputStream, new UTF8Encoding(false), 1024, leaveOpen: true))
                                 {
                                     string line;
-                                    while ((line = await p.StandardOutput.ReadLineAsync()) != null)
+                                    while (capture && (line = await p.StandardOutput.ReadLineAsync()) != null)
                                         await sw.WriteLineAsync(line);
+
+                                    await sw.WriteAsync(await errorReader);
                                 }
 
-                                p.WaitForExit();
+                                p?.WaitForExit();
                             }
                         }
                         break;
@@ -475,7 +496,7 @@ namespace CRUNInstaller.HttpServer
                         break;
 
                     case "/dllinvoke":
-                       var returned = DynamicInvoker.InvokeSingle(query["dll"], query["method"], query["params"], System.Runtime.InteropServices.CallingConvention.Winapi, DynamicInvoker.TypeMap[query["returnType"]]);
+                       var returned = DynamicInvoker.InvokeSingle(query["dll"], query["method"], query["params"], System.Runtime.InteropServices.CallingConvention.Winapi, query["returnType"] ?? "void");
 
                         await res.Return(returned);
                         break;

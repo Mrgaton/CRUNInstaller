@@ -219,7 +219,8 @@ namespace CRUNInstaller
 
                 case "ps1":
                     EnsureTarget(tarjetPath);
-                    CustomRun(powershellPath, defaultPowerShellArgs + (autoClose ? null : " -NoExit") + " -Command \"& \"" + tarjetPath + "\"\"", showWindow, shell, requestUac);
+                    string script = File.Exists(tarjetPath) ? "'" + Path.GetFullPath(tarjetPath).Replace("'", "''") + "'" : tarjetPath;
+                    CustomRun(powershellPath, defaultPowerShellArgs + (autoClose ? null : " -NoExit") + " -Command " + Helper.QuoteArgument("& " + script), showWindow, shell, requestUac);
                     break;
 
                 case "eps1":

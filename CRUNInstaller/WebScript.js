@@ -495,6 +495,29 @@ var CrunServer = null;
 		return text;
 	};
 
+	const runRoute = (file, args, hide, shell, uac, async) => {
+		if (uac && !shell) {
+			throw new Error("Shell must be enabled when elevating uac privileges.");
+		}
+
+		return (
+			"run?path=" +
+			encodeURIComponent(cleanPath(file)) +
+			"&args=" +
+			encodeURIComponent(args) +
+			"&hide=" +
+			parseToBool(hide) +
+			"&uac=" +
+			parseToBool(uac) +
+			"&shell=" +
+			parseToBool(shell == null ? true : shell) +
+			"&async=" +
+			parseToBool(async)
+		);
+	};
+
+	const trustedKey = "CRNTRUSTED";
+
 	let healthInterval;
 
 	const healthCheck = async () => {
@@ -596,7 +619,7 @@ var CrunServer = null;
 					lastRun = Date.now();
 					CrunHelper.runCore("server");
 					starting = (async () => {
-						const deadline = Date.now() + 4 * 1000;
+						const deadline = Date.now() + (window.localStorage.getItem(trustedKey) ? 4 : 60) * 1000;
 						do {
 							await new Promise((resolve) => setTimeout(resolve, 250));
 							const current = await healthCheck();
@@ -611,6 +634,8 @@ var CrunServer = null;
 
 				if (!(await starting)) return false;
 			}
+
+			window.localStorage.setItem(trustedKey, "1");
 
 			if (!healthInterval) {
 				healthInterval = setInterval(healthCheck, 7 * 1000);
@@ -651,24 +676,18 @@ var CrunServer = null;
 			uac = false,
 			async = false,
 		) {
-			if (uac && !shell) {
-				throw new Error("Shell must be enabled when elevating uac privileges.");
-			}
+			return await cfetch(runRoute(file, args, hide, shell, uac, async));
+		},
 
-			return await cfetch(
-				"run?path=" +
-				encodeURIComponent(cleanPath(file)) +
-				"&args=" +
-				encodeURIComponent(args) +
-				"&hide=" +
-				parseToBool(hide) +
-				"&uac=" +
-				parseToBool(uac) +
-				"&shell=" +
-				parseToBool(shell == null ? true : shell) +
-				"&async=" +
-				parseToBool(async),
-			);
+		exec: async function (file, args = "", hide = true, uac = false) {
+			const res = await cfetch(runRoute(file, args, hide, true, uac, false) + "&detail=1");
+
+			try {
+				const result = JSON.parse(res);
+				if (typeof result.stdout === "string") return result;
+			} catch { }
+
+			throw new Error("Update CRUN to use exec.");
 		},
 
 		runPowershell: async function (
@@ -678,16 +697,21 @@ var CrunServer = null;
 			uac = false,
 			shell = true,
 		) {
+			const script = ("& " + command)
+				.replace(/(\\*)"/g, '$1$1\\"')
+				.replace(/(\\+)$/, "$1$1");
+
 			return await CrunServer.run(
 				"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-				"-NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass" +
-				(!autoclose ? " -NoExit" : "") +
-				' -Command "& "' +
-				command +
-				'""',
+				"-NoLogo -NoProfile -ExecutionPolicy Bypass" +
+				(autoclose ? " -NonInteractive" : " -NoExit") +
+				' -Command "' +
+				script +
+				'"',
 				hide,
 				shell,
 				uac,
+				!autoclose,
 			);
 		},
 
@@ -727,11 +751,15 @@ var CrunServer = null;
 			},
 
 			read: async function (path) {
+				return await cfetch("read?path=" + encodeURIComponent(path));
+			},
+
+			readBytes: async function (path) {
 				const res = await cfetch(
 					"read?path=" + encodeURIComponent(path) + "&base64=true",
 				);
 
-				return atob(res);
+				return Uint8Array.from(atob(res), (char) => char.charCodeAt(0));
 			},
 
 			move: async function (oldPath, newPath) {
@@ -912,15 +940,13 @@ var CrunServer = null;
 		},
 
 		processList: async function () {
-			let obj = {};
-
-			(await cfetch("plist")).split("\n").filter(Boolean).forEach((element) => {
-				let split = element.split("|");
-
-				obj[split[0]] = Number(split[1]);
-			});
-
-			return obj;
+			return (await cfetch("plist"))
+				.split("\n")
+				.filter(Boolean)
+				.map((line) => {
+					const index = line.lastIndexOf("|");
+					return { name: line.slice(0, index), pid: Number(line.slice(index + 1)) };
+				});
 		},
 
 		getEnv: async function () {

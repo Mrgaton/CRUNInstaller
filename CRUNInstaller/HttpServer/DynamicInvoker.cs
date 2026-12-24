@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Linq.Expressions;
 using System.Reflection.Emit;
@@ -25,43 +26,75 @@ namespace CRUNInstaller.HttpServer
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool FreeLibrary(IntPtr hModule);
 
-        private static readonly Dictionary<string, (Type Type, Func<string, CharSet, List<IntPtr>, object> Parser)> TypeParsers = new Dictionary<string, (Type, Func<string, CharSet, List<IntPtr>, object>)>(StringComparer.OrdinalIgnoreCase)
+        private static readonly Dictionary<Type, Func<string, object>> TypeParsers = new Dictionary<Type, Func<string, object>>
         {
-            { "intptr", (typeof(IntPtr), (literal, cs, ptrs) => new IntPtr(long.Parse(literal))) },
-            { "string", (typeof(IntPtr), (literal, cs, ptrs) => { // String returns IntPtr for the call
-                    IntPtr ptr;
-                    switch (cs)
-                    {
-                        case CharSet.Unicode:
-                            ptr = Marshal.StringToHGlobalUni(literal);
-                            break;
-                        case CharSet.Ansi:
-                            ptr = Marshal.StringToHGlobalAnsi(literal);
-                            break;
-                        case CharSet.Auto:
-                        default: // Default to Auto if unspecified or invalid
-                            ptr = Marshal.StringToHGlobalAuto(literal);
-                            break;
-                    }
-                    if (ptr != IntPtr.Zero) { // Track only if allocation succeeded
-                        ptrs.Add(ptr); // IMPORTANT: Track pointer for freeing later
-                    }
-                    return ptr;
-                })
-            },
-            { "ulong",  (typeof(ulong),  (literal, cs, ptrs) => ulong.Parse(literal)) },
-            { "long",   (typeof(long),   (literal, cs, ptrs) => long.Parse(literal)) },
-            { "uint",   (typeof(uint),   (literal, cs, ptrs) => uint.Parse(literal)) },
-            { "int",    (typeof(int),    (literal, cs, ptrs) => int.Parse(literal)) },
-            { "ushort", (typeof(ushort), (literal, cs, ptrs) => ushort.Parse(literal)) },
-            { "short",  (typeof(short),  (literal, cs, ptrs) => short.Parse(literal)) },
-            { "byte",   (typeof(byte),   (literal, cs, ptrs) => byte.Parse(literal)) }, // Added byte/sbyte
-            { "sbyte",  (typeof(sbyte),  (literal, cs, ptrs) => sbyte.Parse(literal)) },
-            { "bool",   (typeof(bool),   (literal, cs, ptrs) => bool.Parse(literal)) },
-            { "float",  (typeof(float),  (literal, cs, ptrs) => float.Parse(literal)) }, // Added float/double
-            { "double", (typeof(double), (literal, cs, ptrs) => double.Parse(literal)) },
+            { typeof(IntPtr), literal => new IntPtr(ParseAddress(literal)) },
+            { typeof(UIntPtr), literal => new UIntPtr((ulong)ParseAddress(literal)) },
+            { typeof(ulong),  literal => ulong.Parse(literal) },
+            { typeof(long),   literal => long.Parse(literal) },
+            { typeof(uint),   literal => uint.Parse(literal) },
+            { typeof(int),    literal => int.Parse(literal) },
+            { typeof(ushort), literal => ushort.Parse(literal) },
+            { typeof(short),  literal => short.Parse(literal) },
+            { typeof(byte),   literal => byte.Parse(literal) }, // Added byte/sbyte
+            { typeof(sbyte),  literal => sbyte.Parse(literal) },
+            { typeof(char),   literal => char.Parse(literal) },
+            { typeof(bool),   literal => bool.Parse(literal) },
+            { typeof(float),  literal => float.Parse(literal, CultureInfo.InvariantCulture) }, // Added float/double
+            { typeof(double), literal => double.Parse(literal, CultureInfo.InvariantCulture) },
             // Add other primitive/blittable types as needed
         };
+
+        private static long ParseAddress(string literal) => literal.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? Convert.ToInt64(literal, 16) : long.Parse(literal);
+
+        private static Type ResolveType(string typeName)
+        {
+            // WinAPI LONG, ULONG and BOOL are 32 bit, unlike the C# types with the same name
+            switch (typeName)
+            {
+                case "BOOL":
+                case "LONG": return typeof(int);
+                case "ULONG": return typeof(uint);
+            }
+
+            return TypeMap.TryGetValue(typeName, out var type) ? type : throw new NotSupportedException($"Type '{typeName}' is not supported.");
+        }
+
+        private static CharSet? GetStringCharSet(string typeName, CharSet charSet)
+        {
+            switch (typeName.ToUpperInvariant())
+            {
+                case "LPSTR":
+                case "LPCSTR": return CharSet.Ansi;
+                case "LPWSTR":
+                case "LPCWSTR": return CharSet.Unicode;
+                case "STRING":
+                case "LPTSTR": return charSet;
+                default: return null;
+            }
+        }
+
+        private static IntPtr AllocateString(string literal, CharSet charSet, List<IntPtr> pointers)
+        {
+            IntPtr ptr;
+            switch (charSet)
+            {
+                case CharSet.Unicode:
+                    ptr = Marshal.StringToHGlobalUni(literal);
+                    break;
+                case CharSet.Ansi:
+                    ptr = Marshal.StringToHGlobalAnsi(literal);
+                    break;
+                case CharSet.Auto:
+                default: // Default to Auto if unspecified or invalid
+                    ptr = Marshal.StringToHGlobalAuto(literal);
+                    break;
+            }
+            if (ptr != IntPtr.Zero) { // Track only if allocation succeeded
+                pointers.Add(ptr); // IMPORTANT: Track pointer for freeing later
+            }
+            return ptr;
+        }
 
         /// <summary>
         /// Dynamically invokes a native function from a DLL.
@@ -82,9 +115,10 @@ namespace CRUNInstaller.HttpServer
             string methodName,
             string paramList,
             CallingConvention callConv,
-            Type returnType,
+            string returnTypeName,
             CharSet charSet = CharSet.Auto) // Default to Auto CharSet
         {
+            Type returnType = ResolveType(returnTypeName);
             var tokens = paramList? // Handle potentially null paramList
                 .Split([','], StringSplitOptions.RemoveEmptyEntries)
                 .Select(t => t.Trim())
@@ -106,13 +140,18 @@ namespace CRUNInstaller.HttpServer
                     string typeName = parts[0].Trim();
                     string literal = parts[1].Trim();
 
-                    if (TypeParsers.TryGetValue(typeName, out var parserInfo))
+                    types[i] = ResolveType(typeName);
+                    var stringCharSet = GetStringCharSet(typeName, charSet);
+
+                    if (stringCharSet.HasValue)
+                    {
+                        values[i] = AllocateString(literal, stringCharSet.Value, stringPointersToFree);
+                    }
+                    else if (TypeParsers.TryGetValue(types[i], out var parser))
                     {
                         try
                         {
-                            types[i] = parserInfo.Type;
-                            // Pass charSet and the list to track pointers to the parser
-                            values[i] = parserInfo.Parser(literal, charSet, stringPointersToFree);
+                            values[i] = parser(literal);
                         }
                         catch (FormatException ex)
                         {
@@ -191,7 +230,7 @@ namespace CRUNInstaller.HttpServer
                     // 4. Invoke the Trampoline
                     var result = invoker(values);
 
-                    return FormatReturnValue(result, returnType, charSet);
+                    return FormatReturnValue(result, returnType, GetStringCharSet(returnTypeName, charSet));
                 }
                 finally
                 {
@@ -210,7 +249,7 @@ namespace CRUNInstaller.HttpServer
             }
         }
 
-        private static string FormatReturnValue(object? rawReturnValue, Type expectedReturnType, CharSet charSet)
+        private static string FormatReturnValue(object? rawReturnValue, Type expectedReturnType, CharSet? stringCharSet)
         {
             // Case 1: Expected void
             if (expectedReturnType == typeof(void))
@@ -228,25 +267,14 @@ namespace CRUNInstaller.HttpServer
 
             // Case 3: Expected a string, and got an IntPtr (common for C functions returning char* or wchar_t*)
             // We interpret the IntPtr as a pointer to a string based on the expected type.
-            if ((expectedReturnType == typeof(string) || expectedReturnType.Name.StartsWith("LP")) // Simple heuristic for LPStr etc.
-                 && rawReturnValue is IntPtr ptr && ptr != IntPtr.Zero)
+            if (stringCharSet.HasValue && rawReturnValue is IntPtr ptr)
             {
+                if (ptr == IntPtr.Zero) return "null";
+
                 try
                 {
-                    string? resultString = null;
-                    switch (charSet)
-                    {
-                        case CharSet.Ansi:
-                            resultString = Marshal.PtrToStringAnsi(ptr);
-                            break;
-                        case CharSet.Unicode:
-                        case CharSet.Auto: // Assume Auto means Unicode for return values on modern Windows
-                        default:
-                            resultString = Marshal.PtrToStringUni(ptr);
-                            break;
-                    }
                     // Note: We generally DO NOT free the memory pointed to by a return value unless the API docs explicitly say to.
-                    return resultString ?? "(empty string)"; // Or "(null string)" if PtrToString returns null
+                    return (stringCharSet == CharSet.Ansi ? Marshal.PtrToStringAnsi(ptr) : Marshal.PtrToStringUni(ptr)) ?? "(empty string)";
                 }
                 catch (AccessViolationException) { return $"(Access violation reading string from 0x{ptr.ToInt64():X})"; }
                 catch (Exception ex) { return $"(Error reading string from 0x{ptr.ToInt64():X}: {ex.GetType().Name})"; }
@@ -274,7 +302,7 @@ namespace CRUNInstaller.HttpServer
             // The object is likely boxed, but ToString() usually works well.
             try
             {
-                return rawReturnValue.ToString() ?? "null";
+                return Convert.ToString(rawReturnValue, CultureInfo.InvariantCulture) ?? "null";
             }
             catch (Exception ex)
             {
@@ -292,7 +320,7 @@ namespace CRUNInstaller.HttpServer
             var map = new Dictionary<string, Type>(StringComparer.OrdinalIgnoreCase);
 
             // --- .NET Primitive Types ---
-           /* map.Add("bool", typeof(bool));
+            map.Add("bool", typeof(bool));
             map.Add("byte", typeof(byte));
             map.Add("sbyte", typeof(sbyte));
             map.Add("char", typeof(char)); // Represents a single character value (System.Char), often maps to WCHAR
@@ -304,7 +332,6 @@ namespace CRUNInstaller.HttpServer
             map.Add("ulong", typeof(ulong));
             map.Add("float", typeof(float));
             map.Add("double", typeof(double));
-            map.Add("decimal", typeof(decimal)); // Less common in WinAPI signatures but included for completeness*/
             map.Add("void", typeof(void));     // For specifying return type
 
             // --- Pointer/Handle Types ---
@@ -324,16 +351,9 @@ namespace CRUNInstaller.HttpServer
             // --- Common WinAPI Type Aliases ---
             // Map aliases to their typical underlying .NET equivalent type for the P/Invoke signature.
             // Note: The exact size/signedness can sometimes vary; these are the common mappings.
-            //map.Add("BOOL", typeof(int));      // WinAPI BOOL is typically a 32-bit integer (0 = FALSE, non-zero = TRUE)
             map.Add("BOOLEAN", typeof(byte));  // WinAPI BOOLEAN is typically a byte (0 = FALSE, non-zero = TRUE)
             map.Add("DWORD", typeof(uint));    // 32-bit unsigned integer
-            map.Add("ULONG", typeof(uint));    // Often 32-bit unsigned on Windows (ULONG_PTR matches platform pointer size)
-            map.Add("LONG", typeof(int));      // Often 32-bit signed on Windows (LONG_PTR matches platform pointer size)
-            map.Add("UINT", typeof(uint));     // Unsigned integer
-            map.Add("INT", typeof(int));       // Signed integer
             map.Add("WORD", typeof(ushort));   // 16-bit unsigned integer
-            map.Add("SHORT", typeof(short));   // 16-bit signed integer
-            map.Add("BYTE", typeof(byte));     // 8-bit unsigned integer
             map.Add("WCHAR", typeof(char));    // Represents a wide character (maps to System.Char which is UTF-16)
 
             // Common Handles (all map to IntPtr)
