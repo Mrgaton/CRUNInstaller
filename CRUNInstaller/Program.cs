@@ -1,5 +1,4 @@
-﻿using Mono.Nat;
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -25,7 +24,7 @@ namespace CRUNInstaller
 
         public static readonly Version programVersion = currentAssembly.GetName().Version;
 
-        public static readonly string programProduct = Application.ProductName;
+        public static readonly string programProduct = currentAssembly.GetCustomAttribute<AssemblyProductAttribute>()?.Product ?? currentAssembly.GetName().Name;
         public static readonly string installPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), programProduct.ToLower() + ".exe");
 
         public static readonly string trustedTokensPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), programProduct);
@@ -43,45 +42,41 @@ namespace CRUNInstaller
         };
 
         [STAThread]
-        private static void Main(string[] args)
+        private static int Main(string[] args)
         {
-            if (!Debugger.IsAttached)
+            bool console = false;
+
+            try
             {
-                AppDomain.CurrentDomain.UnhandledException += (object sender, UnhandledExceptionEventArgs ars) =>
+                if (Web.WebHost.TryStart(args)) return 0;
+
+                if (args.Length == 0 && Helper.OnInstallPath)
+                    args = ["help"];
+
+                if (args.Length > 0)
                 {
-                    string exceptionString = ((Exception)ars.ExceptionObject).ToString();
-
-                    if (Helper.ConsoleAtached())
+                    console = AttachConsole(-1) || Console.OpenStandardError() != Stream.Null;
+                    ArgsProcessor.ProcessArguments(args);
+                }
+                else
+                {
+                    Process.Start(new ProcessStartInfo()
                     {
-                        Console.WriteLine(exceptionString);
-                    }
-                    else
-                    {
-                        MessageBox.Show(exceptionString, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    }
+                        FileName = currentAssembly.Location,
+                        Arguments = "Install",
+                        Verb = "runas",
+                        UseShellExecute = true
+                    });
+                }
 
-                    Environment.Exit(0);
-                };
+                return 0;
             }
-
-            if (args.Length == 0 && Helper.OnInstallPath) 
-                args = ["help"];
-
-            if (args.Length > 0)
+            catch (Exception ex) when (!Debugger.IsAttached)
             {
-                AttachConsole(-1);
-                ArgsProcessor.ProcessArguments(args);
-                return;
+                if (console) Console.Error.WriteLine(ex.Message);
+                else MessageBox.Show(ex.Message, Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
             }
-
-            Process.Start(new ProcessStartInfo()
-            {
-                FileName = currentAssembly.Location,
-                Arguments = "Install",
-                Verb = "runas",
-            });
-
-            Environment.Exit(0);
         }
     }
 }

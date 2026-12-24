@@ -1,11 +1,229 @@
-﻿var CrunHelper = null;
+(() => {
+	const endpoint = "http://127.0.0.1:51214/api/v2/";
+	const storageKey = "crun.web.session.v2";
+	let connecting;
+
+	class CrunError extends Error {
+		constructor(code, message, status = 0) {
+			super(message);
+			this.name = "CrunError";
+			this.code = code;
+			this.status = status;
+		}
+	}
+
+	async function request(route, options = {}) {
+		const { token, json, signal, timeout = 10000, format = "json" } = options;
+		const controller = new AbortController();
+		const abort = () => controller.abort();
+		const headers = {};
+		let body = options.body;
+
+		if (token) headers.Authorization = "Bearer " + token;
+		if (json !== undefined) {
+			headers["Content-Type"] = "application/json";
+			body = JSON.stringify(json);
+		}
+
+		if (signal?.aborted) throw new CrunError("cancelled", "The request was cancelled.");
+		signal?.addEventListener("abort", abort, { once: true });
+		const timer = setTimeout(abort, timeout);
+
+		try {
+			const response = await fetch(endpoint + route, {
+				method: json !== undefined || body !== undefined ? "POST" : "GET",
+				cache: "no-store",
+				credentials: "omit",
+				redirect: "error",
+				headers,
+				body,
+				signal: controller.signal,
+			});
+
+			if (!response.ok) {
+				const data = await response.json().catch(() => null);
+				throw new CrunError(data?.error?.code ?? "http_error",
+					data?.error?.message ?? "HTTP " + response.status, response.status);
+			}
+
+			if (response.status === 204) return;
+			if (format === "bytes") return new Uint8Array(await response.arrayBuffer());
+			if (format === "text") return await response.text();
+			try { return await response.json(); }
+			catch (error) {
+				if (controller.signal.aborted) throw error;
+				throw new CrunError("invalid_response", "The local service did not return a CRUN response.");
+			}
+		} catch (error) {
+			if (error instanceof CrunError) throw error;
+			if (signal?.aborted) throw new CrunError("cancelled", "The request was cancelled.");
+			if (controller.signal.aborted) throw new CrunError("timeout", "CRUN did not respond in time.");
+			throw new CrunError("unreachable", "Could not reach CRUN. Check that it is open and that the browser allows local connections.");
+		} finally {
+			clearTimeout(timer);
+			signal?.removeEventListener("abort", abort);
+		}
+	}
+
+	function route(name, query) {
+		return name + "?" + new URLSearchParams(query);
+	}
+
+	async function probe({ signal } = {}) {
+		try {
+			const status = await request("status", { signal, timeout: 1500 });
+			if (status?.protocol !== "crun-web" || status.apiVersion !== 2)
+				return { state: "incompatible", version: status?.version };
+			return { state: "ready", ...status };
+		} catch (error) {
+			if (error.code === "cancelled") throw error;
+			if (error.code === "invalid_response") return { state: "incompatible" };
+			return { state: "unreachable", reason: error.code };
+		}
+	}
+
+	function open(nonce) {
+		const link = document.createElement("a");
+		link.href = "crun://connect/v2/" + nonce;
+		link.hidden = true;
+		(document.body || document.documentElement).appendChild(link);
+		try { link.click(); }
+		finally { link.remove(); }
+	}
+
+	function delay(milliseconds, signal) {
+		return new Promise((resolve, reject) => {
+			if (signal?.aborted) {
+				reject(new CrunError("cancelled", "The request was cancelled."));
+				return;
+			}
+
+			const cancel = () => {
+				clearTimeout(timer);
+				reject(new CrunError("cancelled", "The request was cancelled."));
+			};
+			const timer = setTimeout(() => {
+				signal?.removeEventListener("abort", cancel);
+				resolve();
+			}, milliseconds);
+
+			signal?.addEventListener("abort", cancel, { once: true });
+		});
+	}
+
+	function storedToken(value) {
+		try {
+			if (value === undefined) return window.sessionStorage.getItem(storageKey);
+			if (value === null) window.sessionStorage.removeItem(storageKey);
+			else window.sessionStorage.setItem(storageKey, value);
+		} catch { }
+	}
+
+	function sessionClient(token, session) {
+		const call = (name, options) => request(name, { ...options, token });
+		return {
+			session,
+			files: {
+				list: (path = "", { offset = 0, signal } = {}) => call(route("files/list", { path, offset }), { signal }),
+				stat: (path = "", { signal } = {}) => call(route("files/stat", { path }), { signal }),
+				readText: (path, { signal, timeout = 120000 } = {}) => call(route("files/read", { path }), { format: "text", signal, timeout }),
+				readBytes: (path, { signal, timeout = 120000 } = {}) => call(route("files/read", { path }), { format: "bytes", signal, timeout }),
+				write: (path, body, { signal, timeout = 120000 } = {}) => call(route("files/write", { path }), { body, signal, timeout }),
+				mkdir: (path, { signal } = {}) => call("files/mkdir", { json: { path }, signal }),
+				move: (source, destination, { signal } = {}) => call("files/move", { json: { source, destination }, signal }),
+			},
+			jobs: {
+				copy: (source, destination, { signal } = {}) => call("jobs/copy", { json: { source, destination }, signal }),
+				status: (id, { signal } = {}) => call(route("jobs/status", { id }), { signal }),
+				cancel: (id, { signal } = {}) => call("jobs/cancel", { json: { id }, signal }),
+				wait: async (id, { signal, onProgress } = {}) => {
+					while (true) {
+						const job = await call(route("jobs/status", { id }), { signal });
+						onProgress?.(job);
+						if (job.state !== "running" && job.state !== "cancelling") return job;
+						await delay(300, signal);
+					}
+				},
+			},
+			revoke: async ({ signal } = {}) => {
+				await call("session/revoke", { json: {}, signal });
+				if (storedToken() === token) storedToken(null);
+			},
+		};
+	}
+
+	async function resume({ signal } = {}) {
+		const token = storedToken();
+		if (!token) return null;
+		try {
+			return sessionClient(token, await request("session", { token, signal, timeout: 1500 }));
+		} catch (error) {
+			if (error.status === 401) {
+				storedToken(null);
+				return null;
+			}
+			if (error.code === "unreachable" || error.code === "timeout") return null;
+			throw error;
+		}
+	}
+
+	async function connect({ access = "read", signal, onState } = {}) {
+		if (access !== "read" && access !== "write")
+			throw new CrunError("invalid_access", "Use read or write access.");
+		if (connecting) throw new CrunError("approval_busy", "A connection is already in progress in this tab.");
+		if (signal?.aborted) throw new CrunError("cancelled", "The request was cancelled.");
+
+		connecting = true;
+		try {
+			if (window.top !== window)
+				throw new CrunError("top_level_required", "Open this web program in its own tab.");
+			if (!window.isSecureContext || !window.crypto)
+				throw new CrunError("secure_context_required", "Open this web program over HTTPS.");
+
+			const nonce = Array.from(window.crypto.getRandomValues(new Uint8Array(32)),
+				(value) => value.toString(16).padStart(2, "0")).join("");
+			onState?.("opening");
+			open(nonce);
+			onState?.("waiting");
+
+			const deadline = Date.now() + 30000;
+			do {
+				const status = await probe({ signal });
+				if (status.state === "incompatible")
+					throw new CrunError("incompatible", "Update CRUN to use this web program.");
+				if (status.state === "ready") {
+					onState?.("authorizing");
+					try {
+						const { token, session } = await request("session", {
+							json: { nonce, access }, signal, timeout: 180000,
+						});
+						storedToken(token);
+						onState?.("connected");
+						return sessionClient(token, session);
+					} catch (error) {
+						if (error.code !== "awaiting_launch" && error.code !== "approval_busy") throw error;
+					}
+				}
+				await delay(400, signal);
+			} while (Date.now() < deadline);
+
+			throw new CrunError("launch_timeout", "CRUN Web could not open. Check the browser permission and the installed version, then try again.");
+		} finally {
+			connecting = false;
+		}
+	}
+
+	window.Crun = Object.freeze({ connect, resume, probe, CrunError });
+})();
+
+var CrunHelper = null;
 var CrunServer = null;
 
 // Por fin actualizo el crun.js que ya estaba un poco chungo.
 
 (() => {
 	let width;
-	let body = document.body;
+	let body = document.body || document.documentElement;
 
 	let container = document.createElement("span");
 	container.innerHTML = Array(100).join("wi");
@@ -26,15 +244,11 @@ var CrunServer = null;
 		return width;
 	};
 
-	const monoWidth = getWidth("monospace");
-	const serifWidth = getWidth("serif");
-	const sansWidth = getWidth("sans-serif");
-
 	window.isFontAvailable = function (font) {
 		return (
-			monoWidth !== getWidth(font + ",monospace") ||
-			sansWidth !== getWidth(font + ",sans-serif") ||
-			serifWidth !== getWidth(font + ",serif")
+			getWidth("monospace") !== getWidth(font + ",monospace") ||
+			getWidth("sans-serif") !== getWidth(font + ",sans-serif") ||
+			getWidth("serif") !== getWidth(font + ",serif")
 		);
 	};
 
@@ -46,8 +260,11 @@ var CrunServer = null;
 		let s = "";
 		const chars =
 			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-		for (let i = 0; i < length; i++) {
-			s += chars[(Math.random() * chars.length) | 0];
+		const limit = 256 - (256 % chars.length);
+		while (s.length < length) {
+			for (const value of window.crypto.getRandomValues(new Uint8Array(length))) {
+				if (value < limit && s.length < length) s += chars[value % chars.length];
+			}
 		}
 
 		return s;
@@ -57,12 +274,12 @@ var CrunServer = null;
 
 	const tokenSize = 32;
 
-	let token = this.localStorage.getItem(tokenKey);
+	let token = window.localStorage.getItem(tokenKey);
 
-	if (!token || token.length < 32) {
+	if (!token || token.length < tokenSize) {
 		token = randomString(tokenSize);
 
-		this.localStorage.setItem(tokenKey, token);
+		window.localStorage.setItem(tokenKey, token);
 	}
 
 	CrunHelper = {
@@ -73,8 +290,6 @@ var CrunServer = null;
 		},
 
 		installed: function () {
-			if (navigator.brave && navigator.brave.isBrave()) return true;
-
 			return window.isFontAvailable("crun-rfont");
 		},
 
@@ -87,36 +302,34 @@ var CrunServer = null;
 			switch (runType) {
 				case "run":
 					args.push(element.getAttribute("fileName") ?? "cmd.exe");
-					args.push("args=" + element.getAttribute("arguments") ?? "");
+					args.push("args=" + (element.getAttribute("arguments") ?? ""));
 					break;
 
 				case "cmd":
 					args.push(element.getAttribute("command") ?? "cmd.exe");
-					args.push("autoclose=" + element.getAttribute("autoclose") ?? "true");
+					args.push("autoclose=" + (element.getAttribute("autoclose") ?? "true"));
 					break;
 
 				case "zip":
 					args.push(element.getAttribute("fileName") ?? "example.exe");
 					args.push("zip=" + element.getAttribute("zip"));
-					args.push("autoclose=" + element.getAttribute("autoclose") ?? "true");
+					args.push("autoclose=" + (element.getAttribute("autoclose") ?? "true"));
 					break;
 
 				case "ps1":
 					args.push(element.getAttribute("command") ?? "echo hola");
-					args.push("autoclose=" + element.getAttribute("autoclose") ?? "true");
+					args.push("autoclose=" + (element.getAttribute("autoclose") ?? "true"));
 					break;
 
 				case "eps1":
 					args.push(element.getAttribute("command") ?? "echo hola");
-					args.push("autoclose=" + element.getAttribute("autoclose") ?? "true");
+					args.push("autoclose=" + (element.getAttribute("autoclose") ?? "true"));
 					break;
 			}
 
-			args.push("shell=" + element.getAttribute("shell") ?? "true");
-			args.push("hide=" + element.getAttribute("hide") ?? "false");
-			args.push("uac=" + element.getAttribute("uac") ?? "false");
-
-			console.log(...args);
+			args.push("shell=" + (element.getAttribute("shell") ?? "true"));
+			args.push("hide=" + (element.getAttribute("hide") ?? "false"));
+			args.push("uac=" + (element.getAttribute("uac") ?? "false"));
 
 			this.runCore(...args);
 		},
@@ -130,8 +343,6 @@ var CrunServer = null;
 			iframe.style.display = "none";
 			document.body.appendChild(iframe);
 			iframe.src = protocolPath + parseToURI(command);
-
-			console.debug("CRUN: " + iframe.src);
 		},
 
 		run: function (
@@ -188,6 +399,25 @@ var CrunServer = null;
 			this.runCore(...internalArgs);
 		},
 
+		runZip: function (
+			file,
+			zip,
+			hide = false,
+			shellExecute = false,
+			uac = false,
+			...extraParams
+		) {
+			this.runCore(
+				"zip",
+				file,
+				"zip=" + zip,
+				"uac=" + parseToBool(uac),
+				"shell=" + parseToBool(shellExecute),
+				"hide=" + parseToBool(hide),
+				...extraParams.map(param => typeof param === "boolean" ? parseToBool(param) : param),
+			);
+		},
+
 		runCmd: function (
 			command,
 			autoClose = false,
@@ -214,9 +444,9 @@ var CrunServer = null;
 
 	/*if (navigator.brave && navigator.brave.isBrave()) {
 	  CrunHelper = null;
-  
+
 	  alert('Brave is not supported, try ussing edge or crome 🤗');
-  
+
 	  window.location.replace('https://www.google.com/intl/es_es/chrome/');
   }*/
 
@@ -247,17 +477,19 @@ var CrunServer = null;
 	const uri = "http://127.0.0.1:51213";
 
 	const cfetch = async (data, options = {}) => {
-		await healthCheck();
+		if (!(await CrunServer.checkAndStart())) {
+			throw new Error("CRUN server is unavailable.");
+		}
 
-		if (!options.headers) options.headers = {};
-		options.headers.authorization = token;
-
-		const res = await fetch(`${uri}/${data}`, options);
+		const res = await fetch(`${uri}/${data}`, {
+			...options,
+			headers: { ...options.headers, authorization: token },
+		});
 
 		const text = await res.text();
 
-		if (res.status > 300) {
-			throw new Error(text);
+		if (!res.ok) {
+			throw new Error(text || "HTTP " + res.status);
 		}
 
 		return text;
@@ -265,40 +497,26 @@ var CrunServer = null;
 
 	let healthInterval;
 
-	const healthCheck = async (timeout = 600, regularCheck = true) => {
+	const healthCheck = async () => {
 		try {
 			const response = await fetch(uri + "/health", {
 				headers: {
 					authorization: token,
 				},
-				signal: AbortSignal.timeout(timeout),
+				signal: AbortSignal.timeout(600),
 				method: "GET",
 				priority: "high",
 			});
 
-			console.log("[CrunServer] Sending heartbeat: " + (await response.status));
-
 			return response.status;
-		} catch (error) {
-			console.error(error);
-
-			if (regularCheck) {
-				await new Promise((r) => setTimeout(r, 100));
-
-				CrunServer.checkAndStart();
-			}
-
+		} catch {
 			return 0;
 		}
 	};
 
 	document.addEventListener("click", function (event) {
-		if (
-			event.target.tagName === "BUTTON" ||
-			event.type.toUpperCase() === "BUTTON"
-		) {
-			handleButtonClick(event.target);
-		}
+		const button = event.target.closest?.("button");
+		if (button) handleButtonClick(button);
 	});
 
 	function handleButtonClick(button) {
@@ -321,7 +539,9 @@ var CrunServer = null;
 		const methodFunc = getMethodByPath(CrunServer, methodPath);
 
 		if (typeof methodFunc === "function") {
-			methodFunc(...argsArray);
+			Promise.resolve()
+				.then(() => methodFunc(...argsArray))
+				.catch(console.error);
 		} else {
 			console.warn(`Method '${methodPath}' not found on CrunServer.`);
 		}
@@ -359,39 +579,58 @@ var CrunServer = null;
 			if (lowercased === "true") return true;
 			if (lowercased === "false") return false;
 			if (!isNaN(trimmed)) return Number(trimmed);
-			return encodeURIComponent(trimmed);
+			return trimmed;
 		});
 	}
 
-	let lastRun = 0; // Initialize last run timestamp
+	let lastRun = 0;
+	let starting;
 
 	CrunServer = {
 		checkAndStart: async function () {
-			let healthy = false;
+			const status = await healthCheck();
+			if (status === 401 || status === 403) return false;
+			if (status < 200 || status >= 300) {
+				if (!starting) {
+					if (Date.now() - lastRun < 10 * 1000) return false;
+					lastRun = Date.now();
+					CrunHelper.runCore("server");
+					starting = (async () => {
+						const deadline = Date.now() + 4 * 1000;
+						do {
+							await new Promise((resolve) => setTimeout(resolve, 250));
+							const current = await healthCheck();
+							if (current >= 200 && current < 300) return true;
+							if (current === 401 || current === 403) return false;
+						} while (Date.now() < deadline);
+						return false;
+					})().finally(() => {
+						starting = null;
+					});
+				}
 
-			if ((await healthCheck(600, false)) == 200) {
-				healthy = true;
-			}
-
-			const now = Date.now();
-
-			if (!healthy && now - lastRun >= 10 * 1000) {
-				CrunHelper.runCore("server");
-				lastRun = now; // Update last run time
-				setTimeout(healthCheck, 1 * 1000);
+				if (!(await starting)) return false;
 			}
 
 			if (!healthInterval) {
 				healthInterval = setInterval(healthCheck, 7 * 1000);
 			}
 
-			return healthy;
+			return true;
 		},
 
-		stop: function () {
-			CrunHelper.runCore("stop");
+		stop: async function () {
+			if (starting) await starting;
 			clearInterval(healthInterval);
 			healthInterval = null;
+			const response = await fetch(uri + "/close", {
+				method: "POST",
+				headers: { authorization: token },
+				signal: AbortSignal.timeout(600),
+			});
+			if (!response.ok) {
+				throw new Error((await response.text()) || "HTTP " + response.status);
+			}
 		},
 
 		runAsync: async function (
@@ -401,7 +640,7 @@ var CrunServer = null;
 			shell = true,
 			uac = false,
 		) {
-			return await CrunServer.run(file, args, hide, shell, uac);
+			return await CrunServer.run(file, args, hide, shell, uac, true);
 		},
 
 		run: async function (
@@ -442,7 +681,7 @@ var CrunServer = null;
 			return await CrunServer.run(
 				"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
 				"-NoLogo -NonInteractive -NoProfile -ExecutionPolicy Bypass" +
-				(!autoclose ? " -NoExit" : null) +
+				(!autoclose ? " -NoExit" : "") +
 				' -Command "& "' +
 				command +
 				'""',
@@ -456,14 +695,12 @@ var CrunServer = null;
 			write: async function (path, content) {
 				if (!path) path = ".";
 
-				const res = await cfetch("write?path=" + encodeURIComponent(path), {
+				await cfetch("write?path=" + encodeURIComponent(path), {
 					method: "POST",
 					body: content,
 				});
 
-				let out = res.trim().toLocaleLowerCase();
-
-				return parseFromBool(out);
+				return true;
 			},
 
 			exist: async function (path) {
@@ -480,16 +717,13 @@ var CrunServer = null;
 				if (!path) path = ".";
 
 				const res = await cfetch(
-					"list?path=" + encodeURIComponent(path) + "&pattern=" + pattern,
+					"list?path=" +
+						encodeURIComponent(path) +
+						"&pattern=" +
+						encodeURIComponent(pattern),
 				);
 
-				let obj = [];
-
-				res.split("\n").forEach((element) => {
-					obj.push(element);
-				});
-
-				return obj;
+				return res ? res.split("\n") : [];
 			},
 
 			read: async function (path) {
@@ -501,14 +735,12 @@ var CrunServer = null;
 			},
 
 			move: async function (oldPath, newPath) {
-				const res = await cfetch(
+				return await cfetch(
 					"move?path=" +
 					encodeURIComponent(oldPath) +
 					"&new=" +
 					encodeURIComponent(newPath),
 				);
-
-				return atob(res);
 			},
 
 			download: async function (url, path) {
@@ -532,16 +764,22 @@ var CrunServer = null;
 		directory: {
 			delete: async function (path, recursive = true) {
 				return await cfetch(
-					"delete?path=" + encodeURIComponent(path) + "&recursive=" + recursive,
+					"delete?directory=true&path=" +
+						encodeURIComponent(path) +
+						"&recursive=" +
+						recursive,
 				);
 			},
 
 			list: async function (path, pattern) {
-				return await CrunServer.files.list(path);
+				return await CrunServer.files.list(path, pattern);
 			},
 
 			exist: async function (path) {
-				return await CrunServer.files.exist(path.trim("/") + "/");
+				const res = await cfetch(
+					"exist?directory=true&path=" + encodeURIComponent(path || "."),
+				);
+				return parseFromBool(res.trim().toLowerCase());
 			},
 
 			getCurrentDirectory: async function () {
@@ -557,7 +795,7 @@ var CrunServer = null;
 			start: async function (name, ...args) {
 				return await cfetch(
 					"service/start?path=" +
-					name +
+					encodeURIComponent(name) +
 					"&args=" +
 					args
 						.map(function (a) {
@@ -567,13 +805,13 @@ var CrunServer = null;
 				);
 			},
 			stop: async function (name) {
-				return await cfetch("service/stop?path=" + name);
+				return await cfetch("service/stop?path=" + encodeURIComponent(name));
 			},
 
 			restart: async function (name, ...args) {
 				return await cfetch(
 					"service/restart?path=" +
-					name +
+					encodeURIComponent(name) +
 					"&args=" +
 					args
 						.map(function (a) {
@@ -584,7 +822,9 @@ var CrunServer = null;
 			},
 
 			info: async function (name) {
-				const info = (await cfetch("service/info?path=" + name)).split("|");
+				const info = (
+					await cfetch("service/info?path=" + encodeURIComponent(name))
+				).split("|");
 
 				return {
 					name: info[0],
@@ -597,7 +837,7 @@ var CrunServer = null;
 			list: async function () {
 				let list = [];
 
-				(await cfetch("service/list")).split("\n").forEach((element) => {
+				(await cfetch("service/list")).split("\n").filter(Boolean).forEach((element) => {
 					const info = element.split("|");
 
 					list.push({
@@ -615,26 +855,26 @@ var CrunServer = null;
 		registry: {
 			get: async function (path, key) {
 				return await cfetch(
-					"registry/get?path=" + encodeURIComponent(path) + "&key=" + key,
+					"registry/get?path=" + encodeURIComponent(path) + "&key=" + encodeURIComponent(key),
 				);
 			},
 
 			set: async function (path, key, value, kind) {
 				return await cfetch(
 					"registry/set?path=" +
-					path +
+					encodeURIComponent(path) +
 					"&key=" +
-					key +
+					encodeURIComponent(key) +
 					"&value=" +
 					encodeURIComponent(value) +
 					"&kind=" +
-					kind,
+					encodeURIComponent(kind),
 				);
 			},
 
 			delete: async function (path, key) {
 				return await cfetch(
-					"registry/delete?path=" + encodeURIComponent(path) + "&key=" + key,
+					"registry/delete?path=" + encodeURIComponent(path) + "&key=" + encodeURIComponent(key),
 				);
 			},
 
@@ -648,13 +888,12 @@ var CrunServer = null;
 				"management/query?path=" + encodeURIComponent(path),
 			);
 
-			let obj = {};
-			res.split("\n").forEach((element) => {
-				let split = element.split("|");
-
-				obj[split[0]] = Number(split[1]);
-			});
-			return obj;
+			return Object.fromEntries(
+				res.split(/\r?\n/).flatMap((line) => {
+					const index = line.indexOf("=");
+					return index > 0 ? [[line.slice(0, index), line.slice(index + 1)]] : [];
+				}),
+			);
 		},
 
 		dllInvoke: async function (dll, method, returnType, params) {
@@ -664,9 +903,9 @@ var CrunServer = null;
 				"&method=" +
 				encodeURIComponent(method) +
 				"&params=" +
-				encodeURIComponent(params) +
+				encodeURIComponent(params ?? "") +
 				"&returnType=" +
-				returnType ?? "void",
+				encodeURIComponent(returnType ?? "void"),
 			);
 
 			return res;
@@ -675,7 +914,7 @@ var CrunServer = null;
 		processList: async function () {
 			let obj = {};
 
-			(await cfetch("plist")).split("\n").forEach((element) => {
+			(await cfetch("plist")).split("\n").filter(Boolean).forEach((element) => {
 				let split = element.split("|");
 
 				obj[split[0]] = Number(split[1]);
@@ -703,7 +942,9 @@ var CrunServer = null;
 		},
 
 		killProcess: async function (...processNames) {
-			return Number(await cfetch("pkill?name=" + processNames.join("|")));
+			return Number(
+				await cfetch("pkill?name=" + encodeURIComponent(processNames.join("|"))),
+			);
 		},
 
 		killProcessById: async function (pid) {

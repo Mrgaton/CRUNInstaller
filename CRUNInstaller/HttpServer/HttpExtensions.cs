@@ -11,14 +11,7 @@ namespace CRUNInstaller.HttpServer
         {
             var result = collection[param];
 
-            if (string.IsNullOrEmpty(result)) return defaultValue;
-
-            char fc = char.ToLower(result.Trim()[0]);
-
-            if (fc == 't' || fc == '1') return true;
-            if (fc == 'f' || fc == '0') return false;
-
-            return bool.TryParse(result, out bool boolean) ? boolean : defaultValue;
+            return ArgsProcessor.ParseBool(result, defaultValue);
         }
     }
 
@@ -26,25 +19,21 @@ namespace CRUNInstaller.HttpServer
     {
         public static Encoding TextEncoding { get; set; } = Encoding.UTF8;
 
-        public static async Task Return(this HttpListenerResponse res, string message, bool close = true)
+        public static Task Return(this HttpListenerResponse res, string message)
         {
             byte[] data = TextEncoding.GetBytes(message);
 
-            res.ContentType = "text/html";
+            res.ContentType = "text/plain";
             res.ContentEncoding = TextEncoding;
             res.ContentLength64 = data.LongLength;
 
-            await res.OutputStream.WriteAsync(data, 0, data.Length);
-
-            if(close) 
-                res.OutputStream.Close();
+            return res.OutputStream.WriteAsync(data, 0, data.Length);
         }
-        public static async Task Return(this HttpListenerResponse res, bool close = true)
+
+        public static void Return(this HttpListenerResponse res)
         {
             res.ContentLength64 = 0;
-
             res.StatusCode = 204;
-            if (close) res.OutputStream.Close();
         }
     }
 }

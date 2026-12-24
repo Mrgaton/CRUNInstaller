@@ -17,12 +17,12 @@ A crappy project that I am experimenting to be able to interact with the compute
 
 # Default Options
 
-### `showwindow` `boolean`: Hides or shows the file of the process
-### `shellexecute` `boolean`: Turn on shell execute
+### `hide` `boolean`: Hides the process window. `showwindow` is also supported.
+### `shell` `boolean`: Uses shell execution. `shellexecute` is also supported.
 ### `uac` `boolean`: Request admin elevation to the file
 
 ### `cd` (string): Sets the current directory to the specified one, usefoul to specify where to download the files
-### `run` (string): The file path or the url of the file or the command in case of (cmd | ps1 | eps1)
+### `run` (string): The file path, URL, or command. You can pass it as the second argument or as `run=...`.
 ### `args` (string): The arguments of the file to run
 
 ### `files` (string): Files uris to download separated by char `|` wich the file name can be specified after a `^` example:
@@ -51,21 +51,22 @@ Runs a cmd based in the default options
 
 # Examples
 ```
-//Shutdown computer in 40 seconds
-crun.exe cmd run="shutdown /s /t 40 /f"
+//Print a message
+crun.exe cmd run="echo Hello world"
 
 //Hello world in Base64 encoded powershell command
 crun.exe eps1 showwindow=1 autoclose=0 run="ZQBjAGgAbwAgACIASABlAGwAbABvACAAdwBvAHIAbABkACIA"
 
-//Run sfc scannow
-crun.exe run showwindow=1 shellexecute=1 uac=1 run="sfc" args="/ScanNow"
+//Open Notepad
+crun.exe run notepad.exe showwindow=1 shellexecute=1
 ```
 
-To use from a website
+To use from a website, load `WebScript.js` and call `CrunHelper` from a user action.
 
 ```js
-var iframe = document.createElement("iframe");
-iframe.style.display = "none";
-document.body.appendChild(iframe);
-iframe.src = "crun://run/true/true/cmd";
+CrunHelper.run("notepad.exe");
 ```
+
+When starting the local HTTP server directly from the CLI, pass `ctoken` and send the same value in the `Authorization` header.
+
+For new web programs, see the [CRUN Web API v2 guide](docs/web-api.md).

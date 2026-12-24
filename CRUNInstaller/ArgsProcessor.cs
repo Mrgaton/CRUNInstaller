@@ -1,5 +1,4 @@
 ﻿using CRUNInstaller.HttpServer;
-using CRUNInstaller.Nat;
 using Microsoft.VisualBasic;
 using System;
 using System.Collections.Generic;
@@ -7,18 +6,23 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Windows.Forms;
 
 namespace CRUNInstaller
 {
     internal static class ArgsProcessor
     {
-        private static Dictionary<string, string> argsSplited = new Dictionary<string, string>();
+        private static readonly Dictionary<string, string> argsSplited = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly HashSet<string> optionNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "args", "autoclose", "cd", "cname", "ctoken", "files", "hide", "removeonboot", "run", "safe",
+            "shell", "shellexecute", "showwindow", "tarjetversion", "uac", "zip"
+        };
 
         public static bool ParseBool(string text, bool defaultValue = default)
         {
-            if (string.IsNullOrEmpty(text)) return defaultValue;
+            if (string.IsNullOrWhiteSpace(text)) return defaultValue;
 
             char fc = char.ToLower(text.Trim()[0]);
 
@@ -46,28 +50,34 @@ namespace CRUNInstaller
 
         public static void ProcessArguments(string[] args)
         {
-            bool urlCalled = args[0].StartsWith(Program.programProduct + "://", StringComparison.InvariantCultureIgnoreCase);
+            bool urlCalled = args[0].StartsWith(Program.programProduct + "://", StringComparison.OrdinalIgnoreCase);
 
             if (urlCalled) 
                 args = args[0].Split('/').Skip(2).Select(Uri.UnescapeDataString).ToArray();
 
             args = args.Select(Environment.ExpandEnvironmentVariables).ToArray();
 
-            string[] lowered = args.Select(arg => arg.ToLower()).ToArray();
+            string command = args[0].ToLowerInvariant();
+            string tarjetPath = null;
+            argsSplited.Clear();
 
-            foreach (string argument in args)
+            foreach (string argument in args.Skip(1))
             {
                 int index = argument.IndexOf('=');
+                string key = index > 0 ? argument.Substring(0, index) : null;
 
-                string value = argument.Substring(index + 1);
-
-                if (index != -1)
+                if (key != null && optionNames.Contains(key))
                 {
-                    string key = argument.Substring(0, index).ToLower();
+                    string value = argument.Substring(index + 1);
 
-                    argsSplited.Add(key, !string.IsNullOrEmpty(value) && value[0] == '\"' && value[value.Length - 1] == '\"' ? value.Substring(1, value.Length - 2) : value);
+                    argsSplited[key] = value.Length >= 2 && value[0] == '\"' && value[value.Length - 1] == '\"'
+                        ? value.Substring(1, value.Length - 2)
+                        : value;
                 }
+                else if (tarjetPath == null) tarjetPath = argument;
             }
+
+            if (tarjetPath == null) argsSplited.TryGetValue("run", out tarjetPath);
 
             if (urlCalled)
             {
@@ -99,15 +109,16 @@ namespace CRUNInstaller
                 argsSplited.TryGetValue("cname", out string name);
                 argsSplited.TryGetValue("ctoken", out string token);
 
-                string tokenName = Helper.Base64Url.ToBase64Url(Helper.hashAlg.ComputeHash(Encoding.UTF8.GetBytes(name + token)));
+                if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(token))
+                    throw new ArgumentException("The protocol requires a client name and token.");
+
+                string tokenName = (name + token).Hash();
 
                 string tokenPath = Path.Combine(Program.trustedTokensPath, tokenName);
 
                 if (!File.Exists(tokenPath))
                 {
-                    Helper.KillClonedInstances();
-
-                    if (MessageBox.Show($"Are you sure you want to trust the page \"{name}\" for running commands on your pc?\n\n¡This message won't pop out again for commands from the same website!", Application.ProductName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) Environment.Exit(0);
+                    if (MessageBox.Show($"Allow the client identifying itself as \"{name}\" to run commands on this computer?\n\nOnly continue if you trust the page that opened CRUN.", Application.ProductName, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
 
                     var result = Interaction.InputBox($"Please write \"confirm\" to allow \"{name}\" to run commands", Program.programProduct, "have caution");
 
@@ -117,19 +128,16 @@ namespace CRUNInstaller
                         return;
                     }
 
-                    MessageBox.Show($"Please refresh the page.", Application.ProductName, MessageBoxButtons.OK, MessageBoxIcon.Information);
-
                     if (!Directory.Exists(Program.trustedTokensPath)) 
                         Directory.CreateDirectory(Program.trustedTokensPath);
 
                     File.Create(tokenPath).Close();
-                    //Helper.RemoveOnBoot(tarjetPath);
                 }
             }
 
-            if (args.Length <= 1)
+            if (!urlCalled && args.Length == 1)
             {
-                switch (lowered[0])
+                switch (command)
                 {
                     case "install":
                         Commands.Installer.Install();
@@ -143,8 +151,8 @@ namespace CRUNInstaller
 
             Helper.RemoveFilesOnBoot = GetArgBool("removeonboot", Helper.RemoveFilesOnBoot);
 
-            bool showWindow = !GetArgBool("hide", false);
-            bool shell = GetArgBool("shell", true);
+            bool showWindow = !GetArgBool("hide", !GetArgBool("showwindow", true));
+            bool shell = GetArgBool("shell", GetArgBool("shellexecute", true));
             bool requestUac = GetArgBool("uac", false);
             bool autoClose = GetArgBool("autoclose", true);
 
@@ -155,14 +163,8 @@ namespace CRUNInstaller
             }
             else SetCurrentDirectory(defaultTempPath);
 
-            string tarjetPath = args.Length > 1 ? args[1] : null;
-
-            if (!string.IsNullOrWhiteSpace(tarjetPath) && Helper.IsLink(tarjetPath))
-            {
-                string uriExt = '.' + tarjetPath.Split('?')[0].Split('.').Last();
-
-                tarjetPath = Helper.DownloadFile(tarjetPath, uriExt);
-            }
+            if (Helper.IsLink(tarjetPath))
+                tarjetPath = Helper.DownloadFile(tarjetPath);
 
             argsSplited.TryGetValue("args", out string arguments);
             argsSplited.TryGetValue("files", out string extraFilesString);
@@ -172,15 +174,18 @@ namespace CRUNInstaller
                 Helper.DownloadFiles(extraFilesString.Split('|'));
             }
 
-            switch (lowered[0])
+            switch (command)
             {
                 case "start":
                 case "serve":
                 case "server":
+                    if (!argsSplited.TryGetValue("ctoken", out Server.token) || string.IsNullOrWhiteSpace(Server.token))
+                        throw new ArgumentException("The server requires ctoken.");
+
                     if (requestUac)
                         Helper.EnsureElevated();
 
-                    Helper.KillClonedInstances();
+                    Helper.KillClonedInstances(keepWebHost: urlCalled);
 
                     bool safe = GetArgBool("safe", true);
 
@@ -189,13 +194,11 @@ namespace CRUNInstaller
                         return;
                     }
 
-                    argsSplited.TryGetValue("ctoken", out Server.token);
-
                     Server.Start(null, safe);
                     break;
 
                 case "stop":
-                    Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Program.currentAssembly.FullName)).ToList().ForEach(p => p.Kill());
+                    Helper.KillClonedInstances(keepWebHost: urlCalled);
                     break;
 
                 case "run":
@@ -205,70 +208,51 @@ namespace CRUNInstaller
                 case "zip":
                     argsSplited.TryGetValue("zip", out string zipUrl);
                     Helper.DownloadZip(zipUrl);
-                    CustomRun(tarjetPath, arguments, showWindow, shell, requestUac);
+                    if (!string.IsNullOrWhiteSpace(tarjetPath))
+                        CustomRun(tarjetPath, arguments, showWindow, shell, requestUac);
                     break;
 
                 case "cmd":
+                    EnsureTarget(tarjetPath);
                     CustomRun(string.Join("", (new[] { 'e', 'X', 'e', '.', 'D', 'm', 'C' }).Reverse().ToArray()), "/D " + (autoClose ? "/C " : "/K ") + "\"" + tarjetPath + "\"", showWindow, shell, requestUac);
                     break;
 
                 case "ps1":
+                    EnsureTarget(tarjetPath);
                     CustomRun(powershellPath, defaultPowerShellArgs + (autoClose ? null : " -NoExit") + " -Command \"& \"" + tarjetPath + "\"\"", showWindow, shell, requestUac);
                     break;
 
                 case "eps1":
+                    EnsureTarget(tarjetPath);
                     CustomRun(powershellPath, defaultPowerShellArgs + (autoClose ? null : " -NoExit") + " -EncodedCommand " + tarjetPath, showWindow, shell, requestUac);
                     break;
 
-                case "nat":
-                    argsSplited.TryGetValue("port", out string privatePort);
-                    if (string.IsNullOrEmpty(privatePort)) argsSplited.TryGetValue("private", out privatePort);
-                    if (string.IsNullOrEmpty(privatePort)) argsSplited.TryGetValue("privateport", out privatePort);
-
-                    argsSplited.TryGetValue("public", out string publicPort);
-                    if (string.IsNullOrEmpty(publicPort)) argsSplited.TryGetValue("publicport", out publicPort);
-
-                    argsSplited.TryGetValue("protocol", out string protocol);
-
-                    protocol = protocol ?? "tcp";
-
-                    argsSplited.TryGetValue("lifetime", out string lifetime);
-                    argsSplited.TryGetValue("description", out string description);
-
-                    description = description ?? "CrunHelper map";
-
-                    switch (tarjetPath.Trim().ToLower())
-                    {
-                        case "list":
-                            Console.WriteLine(NatManager.GetMappings());
-                            break;
-
-                        case "map":
-                            Helper.EnsureElevated();
-                            NatManager.Map(protocol, (publicPort ?? privatePort), (privatePort ?? publicPort), (lifetime ?? int.MaxValue.ToString()), description);
-                            break;
-
-                        case "unmap":
-                            Helper.EnsureElevated();
-                            NatManager.UnMap(protocol, (publicPort ?? privatePort), (privatePort ?? publicPort), (lifetime ?? int.MaxValue.ToString()), description);
-                            break;
-                    }
+                case "help":
+                case "--help":
+                case "-h":
+                    Commands.Help.ShowHelp();
                     break;
 
                 default:
                     if (File.Exists(args[0]))
                     {
-                        CustomRun(tarjetPath, arguments, showWindow, shell, requestUac);
+                        CustomRun(Path.GetFullPath(args[0]), arguments, showWindow, shell, requestUac);
                         return;
                     }
 
-                    Commands.Help.ShowHelp();
-                    break;
+                    throw new ArgumentException("Unknown command: " + args[0]);
             }
+        }
+
+        private static void EnsureTarget(string target)
+        {
+            if (string.IsNullOrWhiteSpace(target))
+                throw new ArgumentException("A command or file to run is required.");
         }
 
         private static void CustomRun(string fileName, string arguments = null, bool showWindow = true, bool shell = false, bool runas = false)
         {
+            EnsureTarget(fileName);
 #if DEBUG
             Console.WriteLine("File:" + fileName);
             Console.WriteLine("Args:" + arguments);
@@ -284,15 +268,14 @@ namespace CRUNInstaller
                     FileName = fileName,
                     Arguments = arguments,
                     Verb = (runas ? "runas" : null),
-                    UseShellExecute = shell,
+                    UseShellExecute = shell || runas,
                     CreateNoWindow = !showWindow,
                     WindowStyle = (showWindow ? ProcessWindowStyle.Normal : ProcessWindowStyle.Hidden)
                 });
             }
-            catch (Win32Exception)
+            catch (Win32Exception ex) when (!runas && ex.NativeErrorCode == 740)
             {
-                if (!runas) CustomRun(fileName, arguments, showWindow, shell, true);
-                else throw;
+                CustomRun(fileName, arguments, showWindow, shell, true);
             }
         }
     }

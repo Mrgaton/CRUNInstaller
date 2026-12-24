@@ -1,23 +1,17 @@
-﻿using CRUNInstaller.Nat;
-using Microsoft.Win32;
+﻿using Microsoft.Win32;
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.Diagnostics;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Management;
 using System.Net;
-using System.Net.Http;
-using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
-using System.Web;
 
 namespace CRUNInstaller.HttpServer
 {
@@ -31,90 +25,88 @@ namespace CRUNInstaller.HttpServer
 
         public static void Start(ushort[] ports = null, bool safe = true)
         {
+            if (string.IsNullOrWhiteSpace(token))
+                throw new ArgumentException("The server requires a token.");
+
             ServicePointManager.DefaultConnectionLimit = 1000;
 
-            listener = new HttpListener();
-
-            foreach (var port in ports ?? defaultPorts)
+            using (listener = new HttpListener())
+            using (var cancellation = new CancellationTokenSource())
             {
-                listener.Prefixes.Add($"http://{(!safe ? "*" : "127.0.0.1")}:" + port + '/');
-            }
-
-            listener.Start();
-
-            Task.Factory.StartNew(() =>
-            {
-
-                while (true)
+                foreach (var port in ports ?? defaultPorts)
                 {
-                    Thread.Sleep(20 * 1000);
-
-                    if (HealthCheck < DateTime.Now.AddMinutes(-2))
-                    {
-                        Environment.Exit(0);
-                    }
+                    listener.Prefixes.Add($"http://{(!safe ? "*" : "127.0.0.1")}:" + port + '/');
                 }
-            });
 
-            Console.WriteLine("Listening for connections");
+                Volatile.Write(ref running, 1);
+                Interlocked.Exchange(ref lastHealthCheck, DateTime.UtcNow.Ticks);
+                listener.Start();
+                Console.WriteLine("Listening for connections");
 
-            // Handle requests
-            Task listenTask = HandleIncomingConnections();
-
-            listenTask.GetAwaiter().GetResult();
-
-            listener.Close();
-        }
-
-        private static DateTime HealthCheck = DateTime.Now;
-        private static bool runServer = true;
-        public static async Task HandleIncomingConnections()
-        {
-            while (runServer)
-            {
-                HttpListenerContext ctx = await listener.GetContextAsync();
-
-                if (!runServer) break;
-
+                var watchdog = WatchHealth(cancellation.Token);
                 try
                 {
-                    HttpListenerRequest req = ctx.Request;
-                    HttpListenerResponse res = ctx.Response;
-
-                    if (!string.Equals(req.HttpMethod, "OPTIONS", StringComparison.OrdinalIgnoreCase) && req.Headers.GetValues("authorization")?.FirstOrDefault() != token)
-                    {
-                        res.Close();
-                        continue;
-                    }
-
-                    Task.Factory.StartNew(() => HandleRequest(req, res));
+                    HandleIncomingConnections().GetAwaiter().GetResult();
                 }
-                catch (Exception ex)
+                finally
                 {
-                    Console.Error.WriteLine(ex.ToString());
+                    cancellation.Cancel();
+                    watchdog.GetAwaiter().GetResult();
                 }
             }
         }
-        /*private static HMACMD5 hash = new HMACMD5(Encoding.UTF8.GetBytes("eeee"));
-        private static string EncodePath(string path)
+
+        private static long lastHealthCheck;
+        private static int running;
+
+        private static async Task WatchHealth(CancellationToken cancellation)
         {
-            var splited = path.Split('/');
+            try
+            {
+                while (Volatile.Read(ref running) != 0)
+                {
+                    await Task.Delay(TimeSpan.FromSeconds(20), cancellation).ConfigureAwait(false);
 
-            var result = string.Join("/", splited.Select(e => e.Length > 0 ? BitConverter.ToString(Encoding.UTF8.GetBytes(e)) : ""));
+                    if (Interlocked.Read(ref lastHealthCheck) < DateTime.UtcNow.AddMinutes(-2).Ticks)
+                    {
+                        Stop();
+                        break;
+                    }
+                }
+            }
+            catch (OperationCanceledException) { }
+        }
 
-            Console.WriteLine("from " + path + " to " + result);
-            return result;
-        }*/
+        private static void Stop()
+        {
+            if (Interlocked.Exchange(ref running, 0) != 0) listener.Stop();
+        }
+
+        private static async Task HandleIncomingConnections()
+        {
+            try
+            {
+                while (Volatile.Read(ref running) != 0)
+                {
+                    var context = await listener.GetContextAsync().ConfigureAwait(false);
+                    _ = Task.Run(() => HandleRequest(context.Request, context.Response));
+                }
+            }
+            catch (HttpListenerException) when (Volatile.Read(ref running) == 0) { }
+            catch (ObjectDisposedException) when (Volatile.Read(ref running) == 0) { }
+        }
 
         private const string PathNotFound = "Path not found";
-        private static async void HandleRequest(HttpListenerRequest req, HttpListenerResponse res)
+
+        private static async Task HandleRequest(HttpListenerRequest req, HttpListenerResponse res)
         {
+            bool closeServer = false;
+
             try
             {
                 if (!req.IsLocal)
                 {
-                    res.StatusCode = 418;
-                    res.Close();
+                    res.StatusCode = 403;
                     return;
                 }
 
@@ -128,25 +120,35 @@ namespace CRUNInstaller.HttpServer
 
                 if (string.Equals(req.HttpMethod, "OPTIONS", StringComparison.OrdinalIgnoreCase))    
                 {
-                    res.StatusCode = 200;
-                    res.Close();
+                    res.Return();
                     return;
                 }
-                else if ((req.HttpMethod == "POST") && (req.Url.AbsolutePath == "/close")) runServer = false;
+
+                if (!string.Equals(req.Headers["Authorization"], token, StringComparison.Ordinal))
+                {
+                    res.StatusCode = 401;
+                    await res.Return("Unauthorized");
+                    return;
+                }
 
                 NameValueCollection query = new NameValueCollection();
 
-                foreach (string key in req.QueryString.AllKeys) query[key] = HttpUtility.UrlDecode( Environment.ExpandEnvironmentVariables(req.QueryString[key]));
-
-                //var query = req.QueryString.AllKeys.ToDictionary(k => k, k => Environment.ExpandEnvironmentVariables(req.QueryString[k]));
+                var requestQuery = req.QueryString;
+                foreach (string key in requestQuery.AllKeys)
+                    query[key] = Environment.ExpandEnvironmentVariables(requestQuery[key] ?? string.Empty);
 
                 string path = query["path"];
                 string uriLowered = req.Url.LocalPath.ToLowerInvariant();
 
                 switch (uriLowered)
                 {
+                    case "/close" when req.HttpMethod == "POST":
+                        res.Return();
+                        closeServer = true;
+                        break;
+
                     case "/gcd":
-                        res.Return(Directory.GetCurrentDirectory());
+                        await res.Return(Directory.GetCurrentDirectory());
                         break;
 
                     case "/scd":
@@ -158,9 +160,9 @@ namespace CRUNInstaller.HttpServer
                         bool base64 = bool.TryParse(query["base64"], out bool result) && result;
 
                         if (base64) 
-                            res.Return(Convert.ToBase64String(File.ReadAllBytes(path)));
+                            await res.Return(Convert.ToBase64String(File.ReadAllBytes(path)));
                         else 
-                            res.Return(File.ReadAllText(path));
+                            await res.Return(File.ReadAllText(path));
                         break;
 
                     case "/list":
@@ -168,21 +170,21 @@ namespace CRUNInstaller.HttpServer
 
                         if (!string.IsNullOrEmpty(pattern))
                         {
-                            res.Return(string.Join("\n", Directory.EnumerateDirectories(path, pattern).Select(dir => dir + '\\').Concat(Directory.EnumerateFiles(path, pattern))));
+                            await res.Return(string.Join("\n", Directory.EnumerateDirectories(path, pattern).Select(dir => dir + '\\').Concat(Directory.EnumerateFiles(path, pattern))));
 
                         }
                         else
                         {
-                            res.Return(string.Join("\n", Directory.EnumerateDirectories(path).Select(dir => dir + '\\').Concat(Directory.EnumerateFiles(path))));
+                            await res.Return(string.Join("\n", Directory.EnumerateDirectories(path).Select(dir => dir + '\\').Concat(Directory.EnumerateFiles(path))));
                         }
                         break;
 
                     case "/exist":
-                        res.Return((File.Exists(path) || Directory.Exists(path)).ToString());
+                        await res.Return((Directory.Exists(path) || (!query.GetBoolean("directory") && File.Exists(path))).ToString());
                         break;
 
                     case "/move":
-                        if (path[path.Length - 1] == '\\')
+                        if (Directory.Exists(path))
                         {
                             Directory.Move(path, query["new"]);
                         }
@@ -195,52 +197,51 @@ namespace CRUNInstaller.HttpServer
                         break;
 
                     case "/write":
-                        req.InputStream.CopyTo(File.OpenWrite(path));
+                        using (var source = req.InputStream)
+                            await Helper.WriteFileAsync(path, source);
                         res.Return();
                         break;
 
                     case "/download":
-                        (await Program.client.GetStreamAsync(query["url"])).CopyTo(File.OpenWrite(path));
+                        using (var source = await Program.client.GetStreamAsync(query["url"]))
+                            await Helper.WriteFileAsync(path, source);
                         res.Return();
                         break;
 
                     case "/attributes":
                         if (!Directory.Exists(path) && !File.Exists(path))
                         {
-                            res.StatusCode = 401;
-                            res.Return(PathNotFound);
-                        }
-                        else if (path[path.Length - 1] == '\\')
-                        {
-                            res.Return(new DirectoryInfo(path).Attributes.ToString());
+                            res.StatusCode = 404;
+                            await res.Return(PathNotFound);
                         }
                         else
                         {
-                            res.Return(File.GetAttributes(path).ToString());
+                            await res.Return(File.GetAttributes(path).ToString());
                         }
 
                         break;
 
                     case "/delete":
-                        if (!Directory.Exists(path) && !File.Exists(path))
-                        {
-                            res.StatusCode = 401;
-                            res.Return(PathNotFound);
-                        }
-                        else if (path[path.Length - 1] == '\\')
+                        if (Directory.Exists(path))
                         {
                             Directory.Delete(path, bool.TryParse(query["recursive"], out bool recursive) && recursive);
                         }
-                        else
+                        else if (!query.GetBoolean("directory") && File.Exists(path))
                         {
                             File.Delete(path);
                         }
+                        else
+                        {
+                            res.StatusCode = 404;
+                            await res.Return(PathNotFound);
+                            break;
+                        }
 
-                        res.Return(true.ToString());
+                        await res.Return(true.ToString());
                         break;
 
                     case "/plist":
-                        res.Return(string.Join("\n", Process.GetProcesses().Select(p => p.ProcessName + '|' + p.Id)));
+                        await res.Return(string.Join("\n", Process.GetProcesses().Select(p => p.ProcessName + '|' + p.Id)));
                         break;
 
                     case "/pkill":
@@ -261,7 +262,7 @@ namespace CRUNInstaller.HttpServer
                         else if (int.TryParse(query["pid"], out int pid) && pid > 0) tarjetProcesses.Add(Process.GetProcessById(pid));
 
                         foreach (var proc in tarjetProcesses) proc.Kill();
-                        res.Return(tarjetProcesses.Count.ToString());
+                        await res.Return(tarjetProcesses.Count.ToString());
                         break;
 
                     case "/run":
@@ -283,76 +284,68 @@ namespace CRUNInstaller.HttpServer
                             WindowStyle = hide ? ProcessWindowStyle.Hidden : ProcessWindowStyle.Normal
                         };
 
-                        Process p = Process.Start(info);
-
-                        if (async)
+                        using (var p = Process.Start(info))
                         {
-                            res.Return();
-                        }
-                        else
-                        {
-                            using (var sw = new StreamWriter(res.OutputStream))
+                            if (async)
                             {
-                                while (!p.StandardOutput.EndOfStream)
-                                {
-
-                                    sw.WriteLine(p.StandardOutput.ReadLine());
-                                }
+                                res.Return();
                             }
+                            else
+                            {
+                                res.ContentType = "text/plain; charset=utf-8";
+                                using (var sw = new StreamWriter(res.OutputStream, new UTF8Encoding(false), 1024, leaveOpen: true))
+                                {
+                                    string line;
+                                    while ((line = await p.StandardOutput.ReadLineAsync()) != null)
+                                        await sw.WriteLineAsync(line);
+                                }
 
-                            p.WaitForExit();
-                            res.OutputStream.Close();
+                                p.WaitForExit();
+                            }
                         }
                         break;
 
                     case "/unzip":
-                        new ZipArchive(await Program.client.GetStreamAsync(query["url"])).ExtractToDirectory(path);
+                        using (var source = await Program.client.GetStreamAsync(query["url"]))
+                            Helper.UnzipFromMemory(source, path, overwrite: false);
 
                         res.Return();
                         break;
 
                     case "/health":
-                        HealthCheck = DateTime.Now;
+                        Interlocked.Exchange(ref lastHealthCheck, DateTime.UtcNow.Ticks);
 
                         res.Return();
                         break;
 
                     case "/service/start":
-                        new ServiceController(path).Start(query["args"].Split('|'));
+                        using (var service = new ServiceController(path))
+                            service.Start(string.IsNullOrEmpty(query["args"]) ? [] : query["args"].Split('|'));
                         res.Return();
                         break;
                     case "/service/stop":
-                        new ServiceController(path).Stop();
+                        using (var service = new ServiceController(path))
+                            service.Stop();
                         res.Return();
                         break;
                     case "/service/restart":
-                        var controller = new ServiceController(path);
-                        controller.Stop();
-                        controller.Start(query["args"].Split('|'));
+                        using (var service = new ServiceController(path))
+                        {
+                            service.Stop();
+                            service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+                            service.Start(string.IsNullOrEmpty(query["args"]) ? [] : query["args"].Split('|'));
+                        }
                         res.Return();
                         break;
-                  /*  case "/service/type":
-                        res.Return(new ServiceController(path).ServiceType.ToString());
-                        break;
-                    case "/service/status":
-                        res.Return(new ServiceController(path).Status.ToString());
-                        break;
-                    case "/service/startType":
-                        res.Return(new ServiceController(path).StartType.ToString());
-                        break;
-                    case "/service/handle":
-                        res.Return(new ServiceController(path).ServiceHandle.ToString());
-                        break;*/
                     case "/service/info":
-                        var service = new ServiceController(path);
-
-                        res.Return(service.ServiceType + '|' + service.Status.ToString() + '|' + service.StartType + '|' + service.ServiceHandle);
+                        using (var service = new ServiceController(path))
+                            await res.Return($"{service.DisplayName}|{service.ServiceType}|{service.StartType}|{service.Status}");
                         break;
                     case "/service/list":
                         var content = ServiceController.GetServices().Select(s =>
                         s.DisplayName + '|' + s.ServiceType + '|' + s.StartType + '|' + s.Status);
 
-                        res.Return(string.Join("\n", content));
+                        await res.Return(string.Join("\n", content));
                         break;
 
                     case "/env":
@@ -361,7 +354,7 @@ namespace CRUNInstaller.HttpServer
                         {
                             sb.AppendLine(env.Key + "=" + env.Value);
                         }
-                        res.Return(sb.ToString());
+                        await res.Return(sb.ToString());
                         break;
 
                     case "/registry/get":
@@ -375,11 +368,11 @@ namespace CRUNInstaller.HttpServer
 
                                 if (val is byte[])
                                 {
-                                    res.Return(BitConverter.ToString((byte[])val));
+                                    await res.Return(BitConverter.ToString((byte[])val));
                                 }
                                 else
                                 {
-                                    res.Return(val?.ToString() ?? string.Empty);
+                                    await res.Return(val?.ToString() ?? string.Empty);
                                 }
                             }
                             break;
@@ -416,7 +409,15 @@ namespace CRUNInstaller.HttpServer
                             var hive = Helper.ParseHive(path.Split('\\')[0]);
                             using (var regKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default).OpenSubKey(subKeyPath, writable: false))
                             {
-                                res.Return(string.Join("\n", regKey.GetValueNames().Select(v => v + '=' + regKey.GetValue(v)).Concat(regKey.GetSubKeyNames().Select(skn => skn + '\\'))));
+                                if (regKey == null)
+                                {
+                                    res.StatusCode = 404;
+                                    await res.Return(PathNotFound);
+                                }
+                                else
+                                {
+                                    await res.Return(string.Join("\n", regKey.GetValueNames().Select(v => v + '=' + regKey.GetValue(v)).Concat(regKey.GetSubKeyNames().Select(skn => skn + '\\'))));
+                                }
                             }
                             break;
                         }
@@ -431,6 +432,7 @@ namespace CRUNInstaller.HttpServer
                         {
                             if (wmiObject == null)
                             {
+                                res.StatusCode = 404;
                                 formattedResult = $"No WMI object found for query: 'select * from {oquery}'";
                             }
                             else
@@ -469,67 +471,40 @@ namespace CRUNInstaller.HttpServer
                             }
                         } // wmiObject (if not null), results, and searcher are automatically disposed here
 
-                        res.Return(formattedResult);
+                        await res.Return(formattedResult);
                         break;
 
                     case "/dllinvoke":
                        var returned = DynamicInvoker.InvokeSingle(query["dll"], query["method"], query["params"], System.Runtime.InteropServices.CallingConvention.Winapi, DynamicInvoker.TypeMap[query["returnType"]]);
 
-                        res.Return(returned);
+                        await res.Return(returned);
                         break;
 
-                    case "/nat/list":
-                        {
-                            res.Return(NatManager.GetMappings());
-                            break;
-                        }
-                    case "/nat/map":
-                        {
-                            var port = query["port"];
-                            var publicPort = query["publicPort"];
-                            var privatePort = query["privatePort"];
-
-                            res.Return(NatManager.Map(
-                                query["protocol"],
-                                publicPort ?? privatePort ?? port,
-                                privatePort ?? publicPort ?? port,
-                                query["lifetime"],
-                                query["description"]));
-                            break;
-                        }
-
-                    case "/nat/unmap":
-                        {
-                            var port = query["port"];
-                            var publicPort = query["publicPort"];
-                            var privatePort = query["privatePort"];
-
-                            res.Return(NatManager.UnMap(
-                                query["protocol"],
-                                publicPort ?? privatePort ?? port,
-                                privatePort ?? publicPort ?? port,
-                                query["lifetime"],
-                                query["description"]));
-                            break;
-                        }
-
                     default:
-                        res.Return("Not found " + req.Url.PathAndQuery.ToString());
+                        res.StatusCode = 404;
+                        await res.Return("Not found " + req.Url.PathAndQuery.ToString());
                         break;
                 }
 
             }
             catch (Exception ex)
             {
-                res.StatusCode = 500;
-                res.Return(ex.ToString());
+                try
+                {
+                    res.StatusCode = 500;
+                    await res.Return(ex.Message);
+                }
+                catch (HttpListenerException) { }
+                catch (InvalidOperationException) { }
+                catch (IOException) { }
             }
-
-            try
+            finally
             {
-                res.OutputStream.Close();
+                try { res.Close(); }
+                catch (HttpListenerException) { }
+                catch (IOException) { }
+                if (closeServer) Stop();
             }
-            catch { }
         }
 
     }

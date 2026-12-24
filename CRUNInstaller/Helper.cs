@@ -6,11 +6,11 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
-using System.Net.Http;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Threading.Tasks;
 
 namespace CRUNInstaller
 {
@@ -41,102 +41,78 @@ namespace CRUNInstaller
             return null;
         }
 
-        public static SHA384 hashAlg = SHA384.Create();
-
         public static char fileNameCharSeparator = '^';
 
         public static void DownloadZip(string zipFileUrl)
         {
+            if (string.IsNullOrWhiteSpace(zipFileUrl))
+                throw new ArgumentException("A ZIP URL is required.");
+
             string tempFilesPath = Directory.GetCurrentDirectory();
 
-            string[] urlSplited = zipFileUrl.Split(fileNameCharSeparator);
-            string folder = urlSplited.Length > 1 ? urlSplited[1] : zipFileUrl.Hash();
+            string download = zipFileUrl.TrimStart('!');
+            string[] urlSplited = download.Split([fileNameCharSeparator], 2);
+            string cacheName = download.Hash();
+            string folder = urlSplited.Length > 1 ? urlSplited[1] : cacheName;
 
             string combinedFolder = Path.Combine(tempFilesPath, folder);
-            string hashFileName = Path.Combine(combinedFolder, zipFileUrl.Hash() + ".db");
+            string hashFileName = Path.Combine(combinedFolder, cacheName + ".db");
 
-            if (zipFileUrl[0] != '!' && File.Exists(hashFileName)) return;
-            else if (!Directory.Exists(combinedFolder)) Directory.CreateDirectory(combinedFolder);
-
-            UnzipFromMemory(Program.client.GetStreamAsync(urlSplited[0].TrimStart('!')).Result, string.IsNullOrEmpty(folder) ? tempFilesPath : combinedFolder);
-
-            RemoveOnBoot(combinedFolder);
-
-            if (File.Exists(hashFileName))
+            if (zipFileUrl[0] == '!' || !File.Exists(hashFileName))
             {
-                File.Create(hashFileName);
+                File.Delete(hashFileName);
+                using (var stream = Program.client.GetStreamAsync(urlSplited[0]).GetAwaiter().GetResult())
+                    UnzipFromMemory(stream, combinedFolder);
+
+                File.WriteAllBytes(hashFileName, []);
                 File.SetAttributes(hashFileName, FileAttributes.System | FileAttributes.Hidden);
 
                 RemoveOnBoot(hashFileName);
+                if (!string.IsNullOrEmpty(folder)) RemoveOnBoot(combinedFolder);
             }
 
             Directory.SetCurrentDirectory(combinedFolder);
         }
 
-        public static void DownloadFiles(string[] filesUris = null)
+        public static void DownloadFiles(string[] filesUris)
         {
             string tempFilesPath = Directory.GetCurrentDirectory();
 
             foreach (var file in filesUris)
             {
-                var splited = file.Split(fileNameCharSeparator);
+                if (string.IsNullOrWhiteSpace(file)) continue;
+
+                var splited = file.Split([fileNameCharSeparator], 2);
 
                 string url = splited[0];
-                string fileName = splited.Length > 0 ? splited[1] : null;
-
-                string path = Path.Combine(tempFilesPath, fileName != null ? fileName.Replace('/', '\\') : file.Split('/').Last());
+                string fileName = splited.Length > 1 && splited[1].Length > 0
+                    ? splited[1]
+                    : Path.GetFileName(new Uri(url.TrimStart('!')).AbsolutePath);
+                string path = Path.Combine(tempFilesPath, fileName);
 
                 if (file[0] != '!' && File.Exists(path)) continue;
 
-                using (FileStream fs = File.OpenWrite(path))
-                {
-                    fs.SetLength(0);
-
-                    using (Stream ns = Program.client.GetStreamAsync(url.TrimStart('!')).Result)
-                    {
-                        ns.CopyTo(fs);
-                    }
-                }
-
-                //File.WriteAllBytes(path, Program.wc.DownloadData(url));
+                using (Stream stream = Program.client.GetStreamAsync(url.TrimStart('!')).GetAwaiter().GetResult())
+                    WriteFileAsync(path, stream).GetAwaiter().GetResult();
             }
         }
 
         public static string DownloadFile(string url, string ext = null)
         {
-            if (ext == null) 
-                ext = Path.GetExtension(url.Split('/').Last().Split('?')[0]);
-
             string tempFilesPath = Directory.GetCurrentDirectory();
 
-            string fileName = null;
-
-            if (url.Contains(fileNameCharSeparator))
-            {
-                var splitedInfo = url.Split(fileNameCharSeparator);
-                url = splitedInfo[0];
-                fileName = splitedInfo[1];
-            }
+            var parts = url.Split([fileNameCharSeparator], 2);
+            bool refresh = parts[0][0] == '!';
+            url = parts[0].TrimStart('!');
+            string fileName = parts.Length > 1 ? parts[1] : null;
+            ext ??= Path.GetExtension(new Uri(url).AbsolutePath);
 
             string filePath = fileName != null ? Path.Combine(tempFilesPath, fileName.Replace('/', '\\')) : Path.Combine(tempFilesPath, (url.Split('?')[0] + ext).Hash()) + (string.IsNullOrEmpty(ext) ? ".exe" : ext);
 
-            if (url[0] == '!' || !File.Exists(filePath))
+            if (refresh || !File.Exists(filePath))
             {
-                using (FileStream fs = File.OpenWrite(filePath))
-                using (var request = new HttpRequestMessage(HttpMethod.Get, url.TrimStart('!')))
-                {
-                    using (var response = Program.client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead).Result)
-                    {
-                        if (!response.IsSuccessStatusCode) 
-                            throw new Exception("Could not download file: " + response.StatusCode + " " + response.ReasonPhrase);
-
-                        using (var ns = response.Content.ReadAsStreamAsync().Result)
-                        {
-                            ns.CopyTo(fs);
-                        }
-                    }
-                }
-
+                using (var stream = Program.client.GetStreamAsync(url).GetAwaiter().GetResult())
+                    WriteFileAsync(filePath, stream).GetAwaiter().GetResult();
 
                 RemoveOnBoot(filePath);
             }
@@ -144,10 +120,34 @@ namespace CRUNInstaller
             return filePath;
         }
 
+        public static async Task WriteFileAsync(string path, Stream source, bool overwrite = true)
+        {
+            path = Path.GetFullPath(path);
+            string tempPath = Path.Combine(Path.GetDirectoryName(path), Path.GetRandomFileName());
+            var file = new FileStream(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true);
+
+            try
+            {
+                using (file)
+                    await source.CopyToAsync(file).ConfigureAwait(false);
+
+                if (overwrite && File.Exists(path)) File.Replace(tempPath, path, null);
+                else File.Move(tempPath, path);
+            }
+            finally
+            {
+                File.Delete(tempPath);
+            }
+        }
+
         //private static char GetHexLoweredValue(int i) => (i < 10) ? ((char)(i + 48)) : ((char)(i - 10 + 97));
         private static char GetHexValue(int i) => (i < 10) ? ((char)(i + 48)) : ((char)(i - 10 + 65));
 
-        public static string Hash(this string str) => Base64Url.ToBase64Url(hashAlg.ComputeHash(Encoding.UTF8.GetBytes(str)));
+        public static string Hash(this string str)
+        {
+            using (var hash = SHA384.Create())
+                return Base64Url.ToBase64Url(hash.ComputeHash(Encoding.UTF8.GetBytes(str)));
+        }
 
         public static string ToHex(byte[] value)
         {
@@ -183,34 +183,68 @@ namespace CRUNInstaller
             return arr;
         }*/
 
-        public static void UnzipFromMemory(Stream zipStream, string outputPath)
+        public static void UnzipFromMemory(Stream zipStream, string outputPath, bool overwrite = true)
         {
+            string root = Directory.CreateDirectory(outputPath).FullName.TrimEnd('\\', '/') + Path.DirectorySeparatorChar;
+
             using (var archive = new ZipArchive(zipStream))
             {
                 foreach (var entry in archive.Entries)
                 {
-                    var entryPath = Path.Combine(outputPath, entry.FullName.Replace('/', '\\'));
+                    string entryName = entry.FullName.Replace('/', '\\');
+                    string entryPath = Path.GetFullPath(Path.Combine(root, entryName));
 
-                    if (entry.FullName[entry.FullName.Length - 1] == '/')
+                    if (Path.IsPathRooted(entryName) || !entryPath.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidDataException("ZIP entry is outside the destination directory.");
+
+                    bool directory = entryName.EndsWith("\\", StringComparison.Ordinal);
+                    string path = root;
+
+                    foreach (string part in entryName.TrimEnd('\\').Split('\\'))
                     {
-                        if (!Directory.Exists(entryPath)) Directory.CreateDirectory(entryPath);
+                        if (part.Length == 0 || part.EndsWith(".", StringComparison.Ordinal) || part.EndsWith(" ", StringComparison.Ordinal)
+                            || part.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+                            throw new InvalidDataException("Invalid ZIP entry name.");
 
-                        continue;
+                        path = Path.Combine(path, part);
+                        if ((Directory.Exists(path) || File.Exists(path)) && (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+                            throw new InvalidDataException("ZIP entries cannot follow reparse points.");
                     }
 
-                    entry.ExtractToFile(entryPath, overwrite: true);
+                    if (directory) Directory.CreateDirectory(entryPath);
+                    else
+                    {
+                        Directory.CreateDirectory(Path.GetDirectoryName(entryPath));
+                        using (var source = entry.Open())
+                            WriteFileAsync(entryPath, source, overwrite).GetAwaiter().GetResult();
+                    }
                 }
             }
         }
-        public static void KillClonedInstances()
+        public static void KillClonedInstances(string executablePath = null, bool keepWebHost = false)
         {
-            Process currentProcess = Process.GetCurrentProcess();
+            executablePath ??= Program.currentAssembly.Location;
+            using var currentProcess = Process.GetCurrentProcess();
 
-            foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(Program.currentAssembly.Location)))
+            foreach (var p in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(executablePath)))
             {
-                if (p.Id != currentProcess.Id)
+                using (p)
                 {
-                    p.Kill();
+                    if (p.Id == currentProcess.Id) continue;
+
+                    string path;
+                    try { path = p.MainModule.FileName; }
+                    catch (Win32Exception) { continue; }
+                    catch (InvalidOperationException) { continue; }
+
+                    if (!PathsEquals(path, executablePath)) continue;
+                    if (keepWebHost && Web.WebHost.IsHostProcess(p.Id)) continue;
+
+                    try { p.Kill(); }
+                    catch (InvalidOperationException) when (p.HasExited) { }
+                    catch (Win32Exception) when (p.HasExited) { }
+
+                    if (!p.WaitForExit(5000)) throw new TimeoutException("Could not stop the running CRUN process.");
                 }
             }
         }
@@ -221,17 +255,6 @@ namespace CRUNInstaller
             return tarjetFilePath;
         }
 
-        public static bool ConsoleAtached()
-        {
-            try
-            {
-                if (Console.CursorLeft > int.MinValue) return true;
-            }
-            catch { }
-
-            return false;
-        }
-
         public static bool IsAdministrator()
         {
             using var identity = WindowsIdentity.GetCurrent();
@@ -239,7 +262,7 @@ namespace CRUNInstaller
             return principal.IsInRole(WindowsBuiltInRole.Administrator);
         }
 
-        public static void EnsureElevated()
+        public static void EnsureElevated(bool wait = false)
         {
             if (IsAdministrator())
                 return;
@@ -252,9 +275,10 @@ namespace CRUNInstaller
                 UseShellExecute = true
             };
 
-            Process.Start(processStartInfo);
+            using var process = Process.Start(processStartInfo);
 
-            Environment.Exit(0);
+            if (wait) process.WaitForExit();
+            Environment.Exit(wait ? process.ExitCode : 0);
         }
         public static RegistryHive ParseHive(string hive)
         {
