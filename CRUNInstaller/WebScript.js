@@ -219,8 +219,6 @@
 var CrunHelper = null;
 var CrunServer = null;
 
-// Por fin actualizo el crun.js que ya estaba un poco chungo.
-
 (() => {
 	let width;
 	let body = document.body || document.documentElement;
@@ -442,14 +440,6 @@ var CrunServer = null;
 		},
 	};
 
-	/*if (navigator.brave && navigator.brave.isBrave()) {
-	  CrunHelper = null;
-
-	  alert('Brave is not supported, try ussing edge or crome 🤗');
-
-	  window.location.replace('https://www.google.com/intl/es_es/chrome/');
-  }*/
-
 	function parseToBool(bool) {
 		return bool ? "1" : "0";
 	}
@@ -493,6 +483,87 @@ var CrunServer = null;
 		}
 
 		return text;
+	};
+
+	const api = async (route, args = {}) => {
+		try {
+			return JSON.parse(await cfetch(route, { method: "POST", body: JSON.stringify(args) }));
+		} catch (error) {
+			if (error.message.startsWith("Not found /" + route)) {
+				throw new Error("Update CRUN to use " + route + ".");
+			}
+
+			throw error;
+		}
+	};
+
+	function toBase64(data) {
+		const bytes =
+			typeof data === "string"
+				? new TextEncoder().encode(data)
+				: new Uint8Array(data.buffer ?? data, data.byteOffset ?? 0, data.byteLength);
+
+		let binary = "";
+
+		for (let i = 0; i < bytes.length; i += 0x8000) {
+			binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+		}
+
+		return btoa(binary);
+	}
+
+	function fromBase64(data) {
+		return Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
+	}
+
+	function toPng(data) {
+		return data ? new Blob([fromBase64(data)], { type: "image/png" }) : null;
+	}
+
+	const openChannel = async (route, args, onMessage) => {
+		if (!(await CrunServer.checkAndStart())) {
+			throw new Error("CRUN server is unavailable.");
+		}
+
+		return await new Promise((resolve, reject) => {
+			const socket = new WebSocket(uri.replace("http", "ws") + "/ws/" + route, ["crun", token]);
+			socket.binaryType = "arraybuffer";
+
+			let opened = false;
+			let finish;
+
+			const closed = new Promise((done) => (finish = done));
+
+			socket.onopen = () => socket.send(JSON.stringify(args));
+
+			socket.onmessage = (event) => {
+				if (typeof event.data !== "string") return onMessage(new Uint8Array(event.data));
+
+				const message = JSON.parse(event.data);
+
+				if (message.type === "open") {
+					opened = true;
+
+					return resolve({
+						info: message,
+						closed,
+						send: (data) => socket.send(data),
+						sendJson: (data) => socket.send(JSON.stringify(data)),
+						close: () => socket.close(),
+					});
+				}
+
+				if (message.type === "error" && !opened) return reject(new Error(message.message));
+
+				onMessage(message);
+			};
+
+			socket.onclose = () => {
+				if (!opened) reject(new Error("CRUN could not open the channel."));
+
+				finish();
+			};
+		});
 	};
 
 	const runRoute = (file, args, hide, shell, uac, async) => {
@@ -558,7 +629,6 @@ var CrunServer = null;
 		const methodPath = methodPathRaw.trim();
 		const argsArray = parseArguments(argsPart);
 
-		// Retrieve the method function
 		const methodFunc = getMethodByPath(CrunServer, methodPath);
 
 		if (typeof methodFunc === "function") {
@@ -759,7 +829,7 @@ var CrunServer = null;
 					"read?path=" + encodeURIComponent(path) + "&base64=true",
 				);
 
-				return Uint8Array.from(atob(res), (char) => char.charCodeAt(0));
+				return fromBase64(res);
 			},
 
 			move: async function (oldPath, newPath) {
@@ -786,6 +856,97 @@ var CrunServer = null;
 
 			attributes: async function (path) {
 				return await cfetch("attributes?path=" + encodeURIComponent(path));
+			},
+
+			readRange: async function (path, offset = 0, length = 65536) {
+				return fromBase64(
+					await cfetch(
+						"read?path=" + encodeURIComponent(path) + "&offset=" + offset + "&length=" + length,
+					),
+				);
+			},
+
+			writeAt: async function (path, offset, content) {
+				await cfetch("write?path=" + encodeURIComponent(path) + "&offset=" + offset, {
+					method: "POST",
+					body: content,
+				});
+
+				return true;
+			},
+
+			append: async function (path, content) {
+				await cfetch("write?path=" + encodeURIComponent(path) + "&append=true", {
+					method: "POST",
+					body: content,
+				});
+
+				return true;
+			},
+
+			stream: function (path, chunkSize = 1024 * 1024) {
+				let offset = 0;
+
+				return new ReadableStream({
+					pull: async (controller) => {
+						const chunk = await CrunServer.files.readRange(path, offset, chunkSize);
+						offset += chunk.length;
+
+						if (chunk.length) controller.enqueue(chunk);
+						if (chunk.length < chunkSize) controller.close();
+					},
+				});
+			},
+
+			writer: function (path) {
+				return new WritableStream({
+					start: async () => {
+						await CrunServer.files.write(path, "");
+					},
+					write: async (chunk) => {
+						await CrunServer.files.append(path, chunk);
+					},
+				});
+			},
+
+			stat: async function (path) {
+				return await api("files/stat", { path });
+			},
+
+			entries: async function (path, options = {}) {
+				return await api("files/entries", { path, ...options });
+			},
+
+			mkdir: async function (path) {
+				return await api("files/mkdir", { path });
+			},
+
+			copy: async function (source, destination, overwrite = false) {
+				return await api("files/copy", { source, destination, overwrite });
+			},
+
+			zip: async function (source, destination) {
+				return await api("files/zip", { source, destination });
+			},
+
+			extract: async function (source, destination, overwrite = true) {
+				return await api("files/extract", { source, destination, overwrite });
+			},
+
+			hash: async function (path, algorithm = "SHA256") {
+				return await api("files/hash", { path, algorithm });
+			},
+
+			setAttributes: async function (path, attributes) {
+				return await api("files/attributes", { path, attributes });
+			},
+
+			drives: async function () {
+				return await api("files/drives");
+			},
+
+			watch: async function (path, onChange, options = {}) {
+				return await openChannel("watch", { path, ...options }, onChange);
 			},
 		},
 
@@ -849,6 +1010,10 @@ var CrunServer = null;
 				);
 			},
 
+			startup: async function (name, mode) {
+				return await api("service/startup", { name, mode });
+			},
+
 			info: async function (name) {
 				const info = (
 					await cfetch("service/info?path=" + encodeURIComponent(name))
@@ -888,6 +1053,12 @@ var CrunServer = null;
 			},
 
 			set: async function (path, key, value, kind) {
+				if (value instanceof Uint8Array) {
+					value = Array.from(value, (byte) => byte.toString(16).padStart(2, "0")).join("");
+				} else if (Array.isArray(value)) {
+					value = value.join("\n");
+				}
+
 				return await cfetch(
 					"registry/set?path=" +
 					encodeURIComponent(path) +
@@ -909,6 +1080,301 @@ var CrunServer = null;
 			list: async function (path) {
 				return await cfetch("registry/list?path=" + encodeURIComponent(path));
 			},
+
+			values: async function (path) {
+				return await api("registry/values", { path });
+			},
+
+			deleteKey: async function (path, recursive = false) {
+				return await api("registry/deletekey", { path, recursive });
+			},
+		},
+
+		processes: {
+			list: async function () {
+				return await api("process/list");
+			},
+
+			priority: async function (pid, level) {
+				return await api("process/priority", { pid, level });
+			},
+
+			suspend: async function (pid) {
+				return await api("process/suspend", { pid });
+			},
+
+			resume: async function (pid) {
+				return await api("process/resume", { pid });
+			},
+
+			killTree: async function (pid) {
+				return await api("process/killtree", { pid });
+			},
+
+			modules: async function (pid) {
+				return await api("process/modules", { pid });
+			},
+
+			spawn: async function (file, args = [], options = {}) {
+				let exitCode = null;
+
+				const channel = await openChannel(
+					"process",
+					{
+						path: cleanPath(file),
+						args: typeof args === "string" ? [] : args,
+						commandLine: typeof args === "string" ? args : undefined,
+						cwd: options.cwd,
+						env: options.env,
+					},
+					(message) => {
+						if (message.type === "stdout") options.onStdout?.(message.data);
+						else if (message.type === "stderr") options.onStderr?.(message.data);
+						else if (message.type === "exit") exitCode = message.code;
+					},
+				);
+
+				return {
+					pid: channel.info.pid,
+					write: (data) => channel.sendJson({ type: "stdin", data }),
+					end: () => channel.sendJson({ type: "end" }),
+					kill: () => channel.sendJson({ type: "kill" }),
+					close: channel.close,
+					exited: channel.closed.then(() => exitCode),
+				};
+			},
+		},
+
+		network: {
+			ping: async function (host, options = {}) {
+				return await api("net/ping", { host, ...options });
+			},
+
+			resolve: async function (host) {
+				return await api("net/resolve", { host });
+			},
+
+			adapters: async function () {
+				return await api("net/adapters");
+			},
+
+			connections: async function () {
+				return await api("net/connections");
+			},
+
+			request: async function (url, options = {}) {
+				const binary = options.body !== undefined && typeof options.body !== "string";
+
+				const response = await api("net/http", {
+					url,
+					method: options.method,
+					headers: options.headers,
+					timeout: options.timeout,
+					body: binary ? toBase64(options.body) : options.body,
+					base64: binary,
+				});
+
+				const body = fromBase64(response.body);
+				const text = () => new TextDecoder().decode(body);
+
+				return {
+					...response,
+					body,
+					ok: response.status >= 200 && response.status < 300,
+					text,
+					json: () => JSON.parse(text()),
+				};
+			},
+
+			tcp: async function (host, port, options = {}) {
+				const channel = await openChannel(
+					"tcp",
+					{ host, port, tls: options.tls, verify: options.verify, serverName: options.serverName },
+					(message) => {
+						if (message instanceof Uint8Array) options.onData?.(message);
+						else if (message.type === "error") options.onError?.(new Error(message.message));
+					},
+				);
+
+				return {
+					write: channel.send,
+					close: channel.close,
+					closed: channel.closed,
+				};
+			},
+
+			udp: async function (options = {}) {
+				const channel = await openChannel(
+					"udp",
+					{ port: options.port, broadcast: options.broadcast },
+					(message) => {
+						if (message.type === "message") options.onMessage?.(fromBase64(message.data), message.host, message.port);
+						else if (message.type === "error") options.onError?.(new Error(message.message));
+					},
+				);
+
+				return {
+					port: channel.info.port,
+					send: (data, host, port) => channel.sendJson({ data: toBase64(data), host, port }),
+					close: channel.close,
+					closed: channel.closed,
+				};
+			},
+
+			listen: async function (options = {}) {
+				const channel = await openChannel(
+					"listen",
+					{ port: options.port, host: options.host },
+					(message) => {
+						if (message.type === "connection") options.onConnection?.(message.id, message.host, message.port);
+						else if (message.type === "data") options.onData?.(message.id, fromBase64(message.data));
+						else if (message.type === "disconnect") options.onDisconnect?.(message.id);
+						else if (message.type === "error") options.onError?.(new Error(message.message));
+					},
+				);
+
+				return {
+					port: channel.info.port,
+					send: (id, data) => channel.sendJson({ type: "send", id, data: toBase64(data) }),
+					disconnect: (id) => channel.sendJson({ type: "disconnect", id }),
+					close: channel.close,
+					closed: channel.closed,
+				};
+			},
+		},
+
+		system: {
+			info: async function () {
+				return await api("system/info");
+			},
+
+			env: async function () {
+				return await api("system/env");
+			},
+
+			setEnv: async function (name, value, target = "Process") {
+				return await api("system/setenv", { name, value, target });
+			},
+
+			power: async function (action, options = {}) {
+				return await api("system/power", { action, ...options });
+			},
+
+			programs: async function () {
+				return await api("system/programs");
+			},
+
+			events: async function (log = "Application", count = 50) {
+				return await api("system/events", { log, count });
+			},
+
+			wmi: async function (query, namespace) {
+				return await api("wmi", /\s/.test(query) ? { query, namespace } : { class: query, namespace });
+			},
+		},
+
+		firewall: {
+			list: async function () {
+				return await api("firewall/list");
+			},
+
+			add: async function (rule) {
+				return await api("firewall/add", rule);
+			},
+
+			remove: async function (name) {
+				return await api("firewall/remove", { name });
+			},
+
+			enable: async function (name, enabled = true) {
+				return await api("firewall/enable", { name, enabled });
+			},
+		},
+
+		tasks: {
+			list: async function () {
+				return await api("tasks/list");
+			},
+
+			run: async function (path) {
+				return await api("tasks/run", { path });
+			},
+
+			create: async function (task) {
+				return await api("tasks/create", task);
+			},
+
+			delete: async function (name) {
+				return await api("tasks/delete", { name });
+			},
+		},
+
+		desktop: {
+			readClipboard: async function () {
+				const clipboard = await api("desktop/clipboard");
+
+				return { ...clipboard, image: toPng(clipboard.image) };
+			},
+
+			writeClipboard: async function (content) {
+				if (typeof content === "string") content = { text: content };
+
+				const image = content.image instanceof Blob ? await content.image.arrayBuffer() : content.image;
+
+				return await api("desktop/setclipboard", { ...content, image: image ? toBase64(image) : undefined });
+			},
+
+			notify: async function (message, title) {
+				return await api("desktop/notify", { message, title });
+			},
+
+			screenshot: async function (screen) {
+				const shot = await api("desktop/screenshot", { screen });
+
+				return { width: shot.width, height: shot.height, image: toPng(shot.png) };
+			},
+
+			windows: async function () {
+				return await api("desktop/windows");
+			},
+
+			window: async function (handle, action, options = {}) {
+				return await api("desktop/window", { handle, action, ...options });
+			},
+
+			keys: async function (keys) {
+				return await api("desktop/keys", { keys });
+			},
+
+			type: async function (text) {
+				return await api("desktop/type", { text });
+			},
+
+			mouse: async function (options) {
+				return await api("desktop/mouse", options);
+			},
+
+			open: async function (target, args) {
+				return await api("desktop/open", { target, args });
+			},
+		},
+
+		dialogs: {
+			open: async function (options = {}) {
+				return await api("dialog/open", options);
+			},
+
+			save: async function (options = {}) {
+				return await api("dialog/save", options);
+			},
+
+			folder: async function (title) {
+				return await api("dialog/folder", { title });
+			},
+
+			message: async function (text, options = {}) {
+				return await api("dialog/message", { text, ...options });
+			},
 		},
 
 		managementSearch: async function (path) {
@@ -925,6 +1391,12 @@ var CrunServer = null;
 		},
 
 		dllInvoke: async function (dll, method, returnType, params) {
+			const buffers = Array.isArray(params)
+				? params.some(([type]) => type.toLowerCase() === "buffer")
+				: /(^|,)\s*buffer\s*=/i.test(params ?? "");
+
+			if (Array.isArray(params)) params = JSON.stringify(params);
+
 			const res = await cfetch(
 				"dllinvoke?dll=" +
 				encodeURIComponent(dll) +
@@ -936,7 +1408,11 @@ var CrunServer = null;
 				encodeURIComponent(returnType ?? "void"),
 			);
 
-			return res;
+			if (!buffers) return res;
+
+			const output = JSON.parse(res);
+
+			return { result: output.result, buffers: output.buffers.map(fromBase64) };
 		},
 
 		processList: async function () {

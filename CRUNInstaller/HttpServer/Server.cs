@@ -43,7 +43,6 @@ namespace CRUNInstaller.HttpServer
                 Volatile.Write(ref running, 1);
                 Interlocked.Exchange(ref lastHealthCheck, DateTime.UtcNow.Ticks);
                 listener.Start();
-                Console.WriteLine("Listening for connections");
 
                 var watchdog = WatchHealth(cancellation.Token);
                 try
@@ -69,7 +68,7 @@ namespace CRUNInstaller.HttpServer
                 {
                     await Task.Delay(TimeSpan.FromSeconds(20), cancellation).ConfigureAwait(false);
 
-                    if (Interlocked.Read(ref lastHealthCheck) < DateTime.UtcNow.AddMinutes(-2).Ticks)
+                    if (Sockets.Count == 0 && Interlocked.Read(ref lastHealthCheck) < DateTime.UtcNow.AddMinutes(-2).Ticks)
                     {
                         Stop();
                         break;
@@ -81,7 +80,10 @@ namespace CRUNInstaller.HttpServer
 
         private static void Stop()
         {
-            if (Interlocked.Exchange(ref running, 0) != 0) listener.Stop();
+            if (Interlocked.Exchange(ref running, 0) == 0) return;
+
+            Sockets.CloseAll();
+            listener.Stop();
         }
 
         private static async Task HandleIncomingConnections()
@@ -91,7 +93,7 @@ namespace CRUNInstaller.HttpServer
                 while (Volatile.Read(ref running) != 0)
                 {
                     var context = await listener.GetContextAsync().ConfigureAwait(false);
-                    _ = Task.Run(() => HandleRequest(context.Request, context.Response));
+                    _ = Task.Run(() => context.Request.IsWebSocketRequest ? Sockets.Handle(context) : HandleRequest(context.Request, context.Response));
                 }
             }
             catch (HttpListenerException) when (Volatile.Read(ref running) == 0) { }
@@ -99,6 +101,35 @@ namespace CRUNInstaller.HttpServer
         }
 
         private const string PathNotFound = "Path not found";
+
+        private static byte[] ReadRange(string path, long offset, int length)
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            file.Position = offset;
+
+            var buffer = new byte[(int)Math.Max(0, Math.Min(length, file.Length - offset))];
+            int total = 0, count;
+
+            while (total < buffer.Length && (count = file.Read(buffer, total, buffer.Length - total)) > 0) total += count;
+
+            if (total < buffer.Length) Array.Resize(ref buffer, total);
+
+            return buffer;
+        }
+
+        private static object ToRegistryData(string value, RegistryValueKind kind)
+        {
+            switch (kind)
+            {
+                case RegistryValueKind.MultiString: return value.Split('\n');
+                case RegistryValueKind.DWord: return unchecked((int)long.Parse(value));
+                case RegistryValueKind.QWord: return long.Parse(value);
+                case RegistryValueKind.Binary:
+                    string hex = value.Replace("-", "").Replace(" ", "");
+                    return Enumerable.Range(0, hex.Length / 2).Select(i => Convert.ToByte(hex.Substring(i * 2, 2), 16)).ToArray();
+                default: return value;
+            }
+        }
 
         private static async Task HandleRequest(HttpListenerRequest req, HttpListenerResponse res)
         {
@@ -111,10 +142,6 @@ namespace CRUNInstaller.HttpServer
                     res.StatusCode = 403;
                     return;
                 }
-
-#if DEBUG
-                Console.WriteLine("Request: " + req.HttpMethod + " " + req.Url.ToString());
-#endif
 
                 res.AddHeader("Access-Control-Allow-Origin", "*");
                 res.AddHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -159,6 +186,12 @@ namespace CRUNInstaller.HttpServer
                         break;
 
                     case "/read":
+                        if (query["offset"] != null || query["length"] != null)
+                        {
+                            await res.Return(Convert.ToBase64String(ReadRange(path, long.Parse(query["offset"] ?? "0"), int.Parse(query["length"] ?? "65536"))));
+                            break;
+                        }
+
                         bool base64 = bool.TryParse(query["base64"], out bool result) && result;
 
                         if (base64) 
@@ -199,8 +232,19 @@ namespace CRUNInstaller.HttpServer
                         break;
 
                     case "/write":
+                        bool append = query.GetBoolean("append");
+
                         using (var source = req.InputStream)
-                            await Helper.WriteFileAsync(path, source);
+                        {
+                            if (append || query["offset"] != null)
+                            {
+                                using var file = new FileStream(path, FileMode.OpenOrCreate, FileAccess.Write, FileShare.Read);
+                                file.Position = append ? file.Length : long.Parse(query["offset"]);
+                                await source.CopyToAsync(file);
+                            }
+                            else await Helper.WriteFileAsync(path, source);
+                        }
+
                         res.Return();
                         break;
 
@@ -406,7 +450,7 @@ namespace CRUNInstaller.HttpServer
                             using (var regKey = RegistryKey.OpenBaseKey(hive, RegistryView.Default).CreateSubKey(subKeyPath))
                             {
                                 var kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), query["kind"], true);
-                                regKey.SetValue(query["key"], query["value"], kind);
+                                regKey.SetValue(query["key"], ToRegistryData(requestQuery["value"] ?? string.Empty, kind), kind);
                                 res.Return();
                             }
                             break;
@@ -487,21 +531,26 @@ namespace CRUNInstaller.HttpServer
                                         return $"{key}={valueString}";
                                     });
 
-                                // Join all the formatted "key=value" strings with newlines
                                 formattedResult = string.Join(Environment.NewLine, formattedProperties);
                             }
-                        } // wmiObject (if not null), results, and searcher are automatically disposed here
+                        }
 
                         await res.Return(formattedResult);
                         break;
 
                     case "/dllinvoke":
-                       var returned = DynamicInvoker.InvokeSingle(query["dll"], query["method"], query["params"], System.Runtime.InteropServices.CallingConvention.Winapi, query["returnType"] ?? "void");
+                       var returned = DynamicInvoker.InvokeSingle(query["dll"], query["method"], requestQuery["params"], System.Runtime.InteropServices.CallingConvention.Winapi, query["returnType"] ?? "void");
 
                         await res.Return(returned);
                         break;
 
                     default:
+                        if (Api.Has(uriLowered))
+                        {
+                            await res.Return(await Api.Invoke(uriLowered, req.InputStream));
+                            break;
+                        }
+
                         res.StatusCode = 404;
                         await res.Return("Not found " + req.Url.PathAndQuery.ToString());
                         break;

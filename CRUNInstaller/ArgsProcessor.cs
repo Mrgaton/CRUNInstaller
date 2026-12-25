@@ -254,14 +254,6 @@ namespace CRUNInstaller
         private static void CustomRun(string fileName, string arguments = null, bool showWindow = true, bool shell = false, bool runas = false)
         {
             EnsureTarget(fileName);
-#if DEBUG
-            Console.WriteLine("File:" + fileName);
-            Console.WriteLine("Args:" + arguments);
-            Console.WriteLine("ShowWindow:" + showWindow);
-            Console.WriteLine("shell:" + shell);
-            Console.WriteLine("RunAs:" + runas);
-#endif
-
             try
             {
                 Process.Start(new ProcessStartInfo

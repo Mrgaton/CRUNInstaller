@@ -19,6 +19,10 @@ namespace CRUNInstaller
     {
         [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Auto)] private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, int dwFlags);
 
+        [DllImport("kernel32")] private static extern int GetOEMCP();
+
+        public static readonly Encoding ConsoleEncoding = Encoding.GetEncoding(GetOEMCP());
+
         public static bool RemoveFilesOnBoot = true;
 
         public static void RemoveOnBoot(string filePath)
@@ -143,7 +147,6 @@ namespace CRUNInstaller
             }
         }
 
-        //private static char GetHexLoweredValue(int i) => (i < 10) ? ((char)(i + 48)) : ((char)(i - 10 + 97));
         private static char GetHexValue(int i) => (i < 10) ? ((char)(i + 48)) : ((char)(i - 10 + 65));
 
         public static string Hash(this string str)
@@ -168,23 +171,6 @@ namespace CRUNInstaller
 
             return new string(array);
         }
-
-        /*public static int GetHexVal(int val) => val - (val < 58 ? 48 : (val < 97 ? 55 : 87));
-        public static int GetUpperedHexVal(int val) => val - (val < 58 ? 48 : 55);
-        public static int GetLoweredHexVal(int val) => val - (val < 58 ? 48 : 87);
-        public static byte[] FromHex(string hex)
-        {
-            if (hex.Length % 2 == 1) throw new Exception("The binary key cannot have an odd number of digits");
-
-            byte[] arr = new byte[hex.Length >> 1];
-
-            for (int i = 0; i < hex.Length >> 1; ++i)
-            {
-                arr[i] = (byte)((GetHexVal(hex[i << 1]) << 4) + (GetHexVal(hex[(i << 1) + 1])));
-            }
-
-            return arr;
-        }*/
 
         public static void UnzipFromMemory(Stream zipStream, string outputPath, bool overwrite = true)
         {

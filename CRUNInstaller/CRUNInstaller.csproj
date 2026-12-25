@@ -89,7 +89,14 @@
     <Compile Include="Commands\Installer.cs" />
     <Compile Include="Commands\Help.cs" />
     <Compile Include="Helper.cs" />
+    <Compile Include="HttpServer\Api.cs" />
+    <Compile Include="HttpServer\DesktopApi.cs" />
     <Compile Include="HttpServer\DynamicInvoker.cs" />
+    <Compile Include="HttpServer\FileApi.cs" />
+    <Compile Include="HttpServer\NetworkApi.cs" />
+    <Compile Include="HttpServer\ProcessApi.cs" />
+    <Compile Include="HttpServer\Sockets.cs" />
+    <Compile Include="HttpServer\SystemApi.cs" />
     <Compile Include="HttpServer\HttpExtensions.cs" />
     <Compile Include="Program.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
